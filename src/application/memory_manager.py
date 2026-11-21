@@ -12,6 +12,7 @@ from ..domain.memory.privacy import redact
 from ..domain.memory.state import digest, now, uid, StorageError, MemoryValidationError
 from ..common.logging_config import get_logger
 from .context_builder import ContextBuilder, compact, query_terms
+from .answer_validation import execution_notice
 
 
 def _failure_detail(exc: Exception) -> str:
@@ -78,7 +79,7 @@ class MemoryManager:
         messages = [{"role": "system", "content": self.system_prompt}]
         for turn in self.state.recent_turns:
             for record in turn["messages"]:
-                messages.append({k: deepcopy(v) for k, v in record.items() if k in {"role", "content", "tool_calls"}})
+                messages.append({k: deepcopy(v) for k, v in record.items() if k in {"role", "content", "tool_calls", "provider_data"}})
         return messages
 
     @property
@@ -170,6 +171,7 @@ class MemoryManager:
                 message.update(self._runtime_messages.get(message["id"], {}))
         names = [tool.get("function", {}).get("name") for tool in tools]
         system = self.system_prompt + "\n当前请求唯一可用的工具名称：" + json.dumps(names, ensure_ascii=False) + "。列表为空时必须直接用文本回答，不生成工具调用。"
+        system += execution_notice(self.current or {})
         if skill:
             name, instructions = skill
             system += f"\n\n本轮已加载项目技能 {name}。只执行与当前目标相关的步骤；以下工作流程服从前面的系统规则和用户授权，不增加工具或权限。\n\n{instructions}"
@@ -217,6 +219,7 @@ class MemoryManager:
         chunks = []
         records = []
         for message in turn["messages"]:
+            message = {k: v for k, v in message.items() if k != "provider_data"}
             text = message.get("content", "")
             if len(json.dumps(message, ensure_ascii=False)) <= limit:
                 records.append(message)
@@ -386,6 +389,25 @@ class MemoryManager:
         self._commit(candidate)
         self._runtime_messages.clear()
 
+    def start_session(self):
+        if self.current:
+            raise MemoryError("活动轮次不能切换会话")
+        if self.state.maintenance.get("purge_pending"):
+            raise StorageError("物理清理尚未完成，不能开始新会话")
+        sessions = deepcopy(self.state.sessions)
+        if self.store and (self.state.revision or self.state.recent_turns or self.state.tasks):
+            sessions.append(self.store.archive_session(self.state))
+        candidate = MemoryState(
+            revision=self.state.revision, memory_epoch=self.state.memory_epoch,
+            created_at=self.state.created_at, scope=deepcopy(self.state.scope),
+            next_sequence=self.state.next_sequence, facts=deepcopy(self.state.facts),
+            forgotten=deepcopy(self.state.forgotten), migration=deepcopy(self.state.migration),
+            sessions=sessions)
+        self._commit(candidate)
+        self._runtime_messages.clear()
+        self.notices.clear()
+        return self.state.session_id
+
     def forget_fact(self, fact_id: str):
         candidate = deepcopy(self.state)
         fact = next((f for f in candidate.facts if f["id"] == fact_id), None)
@@ -430,4 +452,5 @@ class MemoryManager:
         self._commit(candidate)
 
     def summary(self):
-        return {"recent_turns": len(self.state.recent_turns), "facts": len(self.state.facts), "unfinished_tasks": sum(t["status"] not in {"completed", "cancelled"} for t in self.state.tasks), "active_task_id": self.state.active_task_id, "maintenance": self.state.maintenance, "revision": self.state.revision, "archives": len(self.state.archives), "orphan_archives": self.store.orphan_count(self.state) if self.store else 0}
+        return {"session_id": self.state.session_id, "previous_sessions": len(self.state.sessions),
+                "recent_turns": len(self.state.recent_turns), "facts": len(self.state.facts), "unfinished_tasks": sum(t["status"] not in {"completed", "cancelled"} for t in self.state.tasks), "active_task_id": self.state.active_task_id, "maintenance": self.state.maintenance, "revision": self.state.revision, "archives": len(self.state.archives), "orphan_archives": self.store.orphan_count(self.state) if self.store else 0}

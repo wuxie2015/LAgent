@@ -49,7 +49,7 @@ def wire_messages(turn: dict, tool_limit: int) -> list[dict]:
         if record["role"] == "tool":
             i += 1
             continue
-        message = {k: deepcopy(record[k]) for k in ("role", "content", "tool_calls") if k in record}
+        message = {k: deepcopy(record[k]) for k in ("role", "content", "tool_calls", "provider_data") if k in record}
         calls = message.get("tool_calls", [])
         if calls:
             results = []

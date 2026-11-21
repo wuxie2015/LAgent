@@ -15,6 +15,7 @@ class MessageRecord(TypedDict, total=False):
     content: str
     tool_calls: list[dict[str, Any]]
     tool_call_id: str
+    provider_data: dict
 
 
 class ToolExecution(TypedDict):
@@ -48,7 +49,9 @@ def message_record(message: dict) -> MessageRecord:
         raise ValueError("消息角色无效")
     if not isinstance(message.get("content", ""), str):
         raise ValueError("消息内容必须是字符串")
-    record = {k: message[k] for k in ("role", "content", "tool_calls", "tool_call_id") if k in message}
+    if "provider_data" in message and not isinstance(message["provider_data"], dict):
+        raise ValueError("模型原始轨迹格式无效")
+    record = {k: message[k] for k in ("role", "content", "tool_calls", "tool_call_id", "provider_data") if k in message}
     record.update(id=uid("msg"), created_at=now())
     return record
 
@@ -79,6 +82,8 @@ def validate_turn(turn: dict) -> None:
             raise ValueError("历史消息角色无效")
         if not isinstance(message.get("id"), str) or message["id"] in ids or not isinstance(message.get("content", ""), str):
             raise ValueError("消息ID或内容无效")
+        if "provider_data" in message and not isinstance(message["provider_data"], dict):
+            raise ValueError("模型原始轨迹格式无效")
         ids.add(message["id"])
         calls = message.get("tool_calls", [])
         if not isinstance(calls, list) or any(not isinstance(c, dict) or not isinstance(c.get("function"), dict) for c in calls):

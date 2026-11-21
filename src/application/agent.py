@@ -12,6 +12,7 @@ from ..domain.memory import MemoryError
 from ..domain.memory.state import StorageError
 from .memory_manager import MemoryManager
 from .tool_execution import ToolExecutor
+from .answer_validation import unsupported_claims
 
 
 class AgentStateError(RuntimeError):
@@ -69,12 +70,14 @@ class Agent:
         active_skill = None
         invalid_tool_retry = False
         forced_final = False
+        answer_correction = ""
         executor = ToolExecutor(self.tools)
         try:
             for round_number in range(1, self.max_tool_rounds + 1):
-                final_only = forced_final or budget.remaining == 1 or round_number == self.max_tool_rounds
+                final_only = bool(answer_correction) or forced_final or budget.remaining == 1 or round_number == self.max_tool_rounds
                 definitions = [] if final_only else [tool.definition for tool in self.tools.values()]
                 notice = "已到本轮最终回答阶段：工具已关闭。请基于已获得的成功结果回答，给出来源，并明确无法确认的部分；不得再请求工具，也不要仅回复达到上限。搜索摘要、社区文章或issue提案不能证明官方当前实现。404只说明该URL读取失败，不能推出源码不存在或提示词未公开；未取得提示词源码时只说“未取得完整system prompt原文”，不要编造文件路径、CLI选项或运行时事件格式。" if final_only else ""
+                notice = answer_correction or notice
                 messages = self.memory.build_context(definitions, extra_system=notice, skill=active_skill)
                 budget.consume_parent()
                 self._emit_model_event("requested", round_number, messages)
@@ -95,7 +98,9 @@ class Agent:
                 if not isinstance(calls, list) or len(calls) > 8 or any(not isinstance(call, dict) or not isinstance(call.get("function"), dict) or not isinstance(call["function"].get("name"), str) for call in calls):
                     raise AgentStateError("模型返回无效工具调用，单轮最多8项")
                 if final_only and (calls or not str(message.get("content") or "").strip()):
-                    answer = self._partial_answer("相同工具调用重复失败，工具阶段已停止" if forced_final else "已到本轮调用上限")
+                    answer = ("模型未能根据实际执行记录给出可靠回答，请核查工具记录后继续。"
+                              if answer_correction else self._partial_answer(
+                                  "相同工具调用重复失败，工具阶段已停止" if forced_final else "已到本轮调用上限"))
                     self.memory.append_message({"role": "assistant", "content": answer})
                     return self._finish_answer(answer, "failed", "model_step_limit")
                 unknown = any(call.get("function", {}).get("name") not in self.tools for call in calls)
@@ -109,9 +114,23 @@ class Agent:
                                   if unknown else "[ask_user 必须单独调用。该批次未执行，请先单独询问用户，再根据回复决定后续操作。]")
                     self.memory.append_message({"role": "assistant", "content": correction})
                     continue
-                message_id = self.memory.append_message(message)
                 if not calls:
-                    return self._finish_answer(message.get("content", "模型没有返回文本回复。"))
+                    answer = str(message.get("content") or "模型没有返回文本回复。")
+                    missing = unsupported_claims(answer, self.memory.current or {})
+                    if missing:
+                        logger.warning("agent_unsupported_claim types=%s", ",".join(missing))
+                        if not final_only:
+                            answer_correction = ("应用已拦截缺少本轮成功工具证据的完成声明：" + "、".join(missing) +
+                                                 "。请仅修正回复，如实说明已获得的结果和未完成事项，勿宣称完成这些操作。"
+                                                 "本次只修正文本，不新增操作，不能根据历史记录或用户的测试输入擅自创建或运行文件。")
+                            self.memory.append_message({"role": "assistant", "content": "[应用已拦截无执行证据的回答，正在校正。]"})
+                            continue
+                        answer = "本轮缺少" + "、".join(missing) + "的成功工具记录，无法确认这些操作已完成。"
+                        self.memory.append_message({"role": "assistant", "content": answer})
+                        return self._finish_answer(answer, "failed", "unsupported_execution_claim")
+                    self.memory.append_message(dict(message, content=answer))
+                    return self._finish_answer(answer)
+                message_id = self.memory.append_message(message)
                 tool_calls = [self._parse_tool_call(call) for call in calls]
                 execution_ids = self.memory.record_tool_starts(tool_calls, message_id)
                 for tool_name, arguments in tool_calls:

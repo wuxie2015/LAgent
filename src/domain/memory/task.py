@@ -46,9 +46,17 @@ def is_task_request(text: str) -> bool:
     """State-changing work, rather than a factual correction or status question."""
     if re.search(r"明确更正|补充.*(?:事实|偏好)|默认.*(?:回复|标注)|时区.*偏好", text) and not re.search(r"修改.*(?:文件|代码)|实现|开发", text):
         return False
-    if re.search(r"(?:是否|有哪|为什么|什么是|解释|列出.*(?:任务|作业)|现在.*吗|完成了吗|缺少什么|提供什么|状态是什么|已经.*吗)", text) and not re.search(r"请.*(?:创建|实现|修改|写完|取消|停止|部署|安装|运行|启动|删除|写入|生成)", text):
+    if re.search(r"(?:是否|有哪|为什么|什么是|解释|列出.*(?:任务|作业)|现在.*吗|完成了吗|缺少什么|提供什么|状态是什么|已经.*吗)", text) and not re.search(r"请.*(?:创建|实现|修改|写|取消|停止|部署|安装|运行|启动|删除|生成)", text):
         return False
-    return bool(re.search(r"实现|修改|创建|开发|排查|修复|整理|调研|制作|完成|执行|继续|取消|停止|写完|等待|等我|返工|恢复|部署|安装|运行|启动|删除|写入|撰写|生成|build|create|implement|fix|continue|cancel|resume|deploy|install|run|delete|write|generate", text, re.I))
+    return bool(re.search(r"实现|修改|创建|开发|排查|修复|整理|调研|制作|完成|执行|继续|取消|停止|写完|等待|等我|返工|恢复|部署|安装|运行|启动|删除|写入|撰写|生成|(?:请|帮我|给我|为我)写|^写(?:一|个|份|段|封|篇)|build|create|implement|fix|continue|cancel|resume|deploy|install|run|delete|write|generate", text, re.I))
+
+
+def requires_local_execution(text: str) -> bool:
+    return bool(re.search(
+        r"(?:创建|修改|写入|删除|运行|执行|部署|安装).{0,30}"
+        r"(?:文件|目录|代码|命令|程序|脚本|服务|[\w./-]+\.(?:py|js|ts|jsx|tsx|sh|json|txt|md|yaml|yml)\b)"
+        r"|(?:create|edit|write|delete|run|deploy|install).{0,40}"
+        r"(?:file|directory|code|command|script|service|[\w./-]+\.(?:py|js|ts|sh)\b)", text, re.I))
 
 
 def _goal_key(goal: str) -> str:
@@ -139,10 +147,12 @@ def apply_tasks(state: MemoryState, changes: list[dict], turn: dict) -> None:
             if turn["status"] != "completed" or not any(m["role"] in {"assistant", "tool"} for m in refs):
                 raise MemoryValidationError("完成任务缺少成功轮次证据")
             executions = [e for e in turn["tool_executions"] if e["name"] not in NON_COMPLETION_TOOLS]
+            requires_execution = requires_local_execution(user_text)
+            if requires_execution:
+                executions = [e for e in executions if e["name"] in {"shell", "write_file", "run_python"}]
             completion_results = {e["result_message_id"] for e in executions}
             if not any(m["role"] == "assistant" or m["id"] in completion_results for m in refs):
                 raise MemoryValidationError("技能匹配或用户沟通结果不能作为任务完成证据")
-            requires_execution = bool(re.search(r"(?:创建|修改|写入|删除|运行|执行|部署|安装).{0,15}(?:文件|目录|代码|命令|程序|服务)|(?:create|edit|write|delete|run|deploy|install).{0,25}(?:file|directory|code|command|service)", user_text, re.I))
             if requires_execution and not executions:
                 raise MemoryValidationError("本机操作任务缺少实际执行证据")
             if executions and (any(e["status"] != "succeeded" for e in executions)

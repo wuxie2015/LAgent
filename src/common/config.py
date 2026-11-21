@@ -57,14 +57,22 @@ class Settings:
     notification_timeout: float = 15.0
     subagent_enabled: bool = True
     subagent_policy: SubagentPolicy = field(default_factory=SubagentPolicy)
+    model_provider: str = "ollama"
+    gemini_api_key: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":
         _load_dotenv()
         root = Path(__file__).resolve().parents[2]
+        provider = os.getenv("MODEL_PROVIDER", "ollama").strip().lower()
+        if provider not in {"ollama", "gemini"}:
+            raise ValueError("MODEL_PROVIDER 必须为 ollama 或 gemini")
         return cls(
-            ollama_host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/"),
-            model=os.getenv("OLLAMA_MODEL", "gpt-oss:120b-cloud"),
+            ollama_host=os.getenv("OLLAMA_HOST", "http://192.168.3.120:11434").rstrip("/"),
+            model=(os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") if provider == "gemini"
+                   else os.getenv("OLLAMA_MODEL", "huihui-ai_Huihui-Qwen3-4B-abliterated-v2-GGUF:Q4_K_M")),
+            model_provider=provider,
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
             tavily_api_key=os.getenv("TAVILY_API_KEY") or None,
             search_result_limit=int(os.getenv("SEARCH_RESULT_LIMIT", "5")),
             log_level=os.getenv("LOG_LEVEL", "INFO"),

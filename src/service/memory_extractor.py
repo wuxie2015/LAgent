@@ -6,7 +6,9 @@ from pathlib import Path
 
 from ..domain.memory.state import MemoryValidationError
 from ..domain.memory.fact import is_successful_shell_observation
+from ..domain.memory.task import requires_local_execution
 from ..common.logging_config import get_logger
+from .memory_schema import memory_response_schema
 
 
 class ModelMemoryExtractor:
@@ -20,7 +22,11 @@ class ModelMemoryExtractor:
         sources = [{"turn_id": turn.get("id"), "message_id": m["id"]} for m in turn.get("messages", [])]
         user_sources = [ref for ref, m in zip(sources, turn.get("messages", [])) if m["role"] == "user"]
         shell_sources = [ref for ref, m in zip(sources, turn.get("messages", [])) if is_successful_shell_observation(m)]
-        successful_results = {e.get("result_message_id") for e in turn.get("tool_executions", []) if e["status"] == "succeeded"}
+        user_text = "\n".join(m.get("content", "") for m in turn.get("messages", []) if m["role"] == "user")
+        local_execution = requires_local_execution(user_text)
+        successful_results = {e.get("result_message_id") for e in turn.get("tool_executions", [])
+                              if e["status"] == "succeeded" and (
+                                  not local_execution or e["name"] in {"shell", "write_file", "run_python"})}
         completion_sources = [ref for ref, m in zip(sources, turn.get("messages", []))
                               if turn.get("status") == "completed" and
                               (m["id"] == turn.get("final_message_id") or m["id"] in successful_results)]
@@ -34,14 +40,20 @@ class ModelMemoryExtractor:
             contract["required_user_evidence"] = user_sources
             contract["allowed_completion_evidence"] = completion_sources
             contract["available_task_ids"] = [task["id"] for task in batch.get("tasks", [])]
-            contract["completed_requires_tool_evidence"] = bool(turn.get("tool_executions"))
+            contract["completed_requires_tool_evidence"] = bool(turn.get("tool_executions")) or local_execution
             contract["successful_tool_evidence"] = [ref for ref in completion_sources if ref["message_id"] in successful_results]
+        schema = memory_response_schema(contract, field, batch.get("scope_id", "project"))
+        example = {"schema_version": 1, "source_turn_ids": batch["source_turn_ids"], field: []}
+        prompt += "\n无可提取内容时逐字返回：" + json.dumps(example, ensure_ascii=False)
         prompt += "\n本次唯一合法的响应头和来源清单（ID必须逐字复制，不得从参考属性复制旧来源）：\n" + json.dumps(contract, ensure_ascii=False)
         payload = json.dumps(batch, ensure_ascii=False)
-        if len(payload) + len(prompt) > self.max_chars:
+        structured = getattr(self.client, "chat_structured", None)
+        format_chars = len(json.dumps(schema, ensure_ascii=False)) if callable(structured) else 0
+        if len(payload) + len(prompt) + format_chars > self.max_chars:
             raise MemoryValidationError("提取输入超出预算，需要继续分片")
         started = time.monotonic()
-        response = self.client.chat([{"role": "system", "content": prompt}, {"role": "user", "content": payload}], [])
+        messages = [{"role": "system", "content": prompt}, {"role": "user", "content": payload}]
+        response = structured(messages, schema) if callable(structured) else self.client.chat(messages, [])
         response_chars = None
         try:
             message = response["message"]

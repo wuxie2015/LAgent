@@ -13,7 +13,7 @@ from ..common import Settings, configure_logging, load_system_prompt
 from ..domain import ModelExecutionEvent, ToolExecutionEvent
 from ..domain.memory import MemoryError
 from ..domain.memory.state import StorageError
-from ..service import OllamaClient, OllamaError
+from ..service import OllamaClient, OllamaError, GeminiClient, GeminiError
 from ..service.memory_store import JsonMemoryStore
 from ..service.memory_extractor import ModelMemoryExtractor
 from ..tools import ShellTool, WebSearchTool, WebFetchTool
@@ -35,6 +35,14 @@ def _enable_line_editing() -> None:
     except ImportError:
         # Piped input and Python builds without readline keep the standard input path.
         pass
+
+
+def _model_client(settings, *, model=None, timeout=180, json_mode=False):
+    if settings.model_provider == "gemini":
+        return GeminiClient(settings.gemini_api_key, model or settings.model,
+                            timeout=timeout, json_mode=json_mode)
+    return OllamaClient(settings.ollama_host, model or settings.model,
+                        timeout=timeout, json_mode=json_mode)
 
 
 def _show_model_event(event: ModelExecutionEvent, debug: bool = False) -> None:
@@ -163,9 +171,10 @@ def main() -> None:
         system_prompt = load_system_prompt()
         with ExitStack() as stack:
             store = stack.enter_context(JsonMemoryStore(settings.memory_dir)) if settings.memory_enabled else None
-            extractor = ModelMemoryExtractor(OllamaClient(settings.ollama_host, settings.memory_model or settings.model,
+            extractor = ModelMemoryExtractor(_model_client(settings, model=settings.memory_model or settings.model,
                 timeout=settings.memory_policy.maintenance_timeout, json_mode=True), settings.memory_policy.extraction_max_chars)
             memory = MemoryManager(system_prompt, store, extractor, settings.memory_policy)
+            memory.start_session()
             schedule_tool = None
             files = ProjectFilesTool(Path.cwd(), blocked_paths=(
                 settings.memory_dir, settings.schedule_db, Path(__file__).resolve().parents[2] / "data",
@@ -175,7 +184,7 @@ def main() -> None:
             tools = [
                 WebSearchTool(settings.tavily_api_key, settings.search_result_limit), WebFetchTool(), ShellTool(),
                 files, WriteFileTool(files), python_runner,
-                SkillSearchTool(OllamaClient(settings.ollama_host, settings.model, timeout=30, json_mode=True),
+                SkillSearchTool(_model_client(settings, timeout=30, json_mode=True),
                                Path(__file__).resolve().parents[2] / "resource" / "skills"),
                 AskUserTool(_read_user_reply),
             ]
@@ -198,7 +207,7 @@ def main() -> None:
                     # A scheduled run has isolated, in-memory context and search only.
                     prompt = load_system_prompt() + "\n\n计划任务约束：只读执行，使用网页搜索和网页读取工具获取信息；不得调用 Shell、修改文件或声称已完成未执行的外部操作。"
                     background = Agent(
-                        client=OllamaClient(settings.ollama_host, settings.model, timeout=30),
+                        client=_model_client(settings, timeout=30),
                         tools=[WebSearchTool(settings.tavily_api_key, settings.search_result_limit), WebFetchTool()],
                         system_prompt=prompt,
                     )
@@ -221,19 +230,17 @@ def main() -> None:
                 tools.append(schedule_tool)
             if settings.subagent_enabled:
                 tools.append(DelegateTaskTool(SubagentRunner(
-                    OllamaClient(settings.ollama_host, settings.model),
+                    _model_client(settings),
                     Path(__file__).resolve().parents[2],
                     WebSearchTool(settings.tavily_api_key, settings.search_result_limit),
                     settings.subagent_policy, _show_subagent_event, blocked_paths=(settings.memory_dir,))))
-            agent = Agent(client=OllamaClient(settings.ollama_host, settings.model),
+            agent = Agent(client=_model_client(settings),
                 tools=tools,
                 system_prompt=system_prompt, memory=memory, execution_policy=settings.subagent_policy,
                 on_tool_event=lambda e: _show_tool_event(e, settings.memory_debug_content),
                 on_model_event=lambda e: _show_model_event(e, settings.memory_debug_content))
             print(f"Lin Agent 已启动（模型：{settings.model}）。输入 /help 查看命令。")
-            unfinished = memory.summary()["unfinished_tasks"]
-            if unfinished:
-                print(f"[记忆] 已恢复 {unfinished} 个未完成任务，输入 /memory tasks 查看；不会自动执行。")
+            print(f"[记忆] 新会话：{memory.state.session_id}，长期事实 {len(memory.state.facts)} 条。")
             logger.info("agent_started model=%s", settings.model)
             while True:
                 for notice in memory.notices:
@@ -275,7 +282,7 @@ def main() -> None:
                 except EOFError:
                     print("\n再见。")
                     return
-                except (AgentStateError, OllamaError, MemoryError, OSError, ValueError) as exc:
+                except (AgentStateError, OllamaError, GeminiError, MemoryError, OSError, ValueError) as exc:
                     print(f"\n错误：{exc}")
     except (MemoryError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"启动失败：{exc}")

@@ -98,6 +98,8 @@ class JsonMemoryStore:
         state = MemoryState.from_dict(self._read(path))
         for ref in state.archives:
             self.load_archived_turn(ref)
+        for ref in state.sessions:
+            self.load_session(ref)
         return state
 
     def commit(self, state: MemoryState, expected_revision: int) -> None:
@@ -137,6 +139,29 @@ class JsonMemoryStore:
             return content
         except (KeyError, TypeError) as exc:
             raise MemoryError("归档引用无效") from exc
+
+    def archive_session(self, state: MemoryState) -> dict:
+        content = {name: getattr(state, name) for name in (
+            "session_id", "session_started_at", "memory_epoch", "scope", "next_sequence",
+            "recent_turns", "tasks", "active_task_id", "compaction", "archives", "maintenance")}
+        relative = f"sessions/{state.session_id}-{state.revision}.json"
+        path = self._path(relative)
+        checksum = digest(content)
+        if path.exists():
+            if digest(self._read(path)) != checksum:
+                raise MemoryError("同ID会话归档内容冲突")
+        else:
+            self._write(path, content)
+        return {"session_id": state.session_id, "path": relative, "hash": checksum,
+                "epoch": state.memory_epoch, "started_at": state.session_started_at,
+                "ended_at": state.updated_at, "turns": len(state.recent_turns),
+                "tasks": len(state.tasks), "archive_paths": [ref["path"] for ref in state.archives]}
+
+    def load_session(self, ref: dict) -> dict:
+        content = self._read(self._path(ref["path"]))
+        if digest(content) != ref["hash"] or content.get("session_id") != ref["session_id"]:
+            raise MemoryError("会话归档哈希或ID不匹配")
+        return content
 
     def migrate(self, state: MemoryState) -> MemoryState:
         legacy = self._path("history.json")
@@ -204,13 +229,15 @@ class JsonMemoryStore:
 
     def orphan_count(self, state: MemoryState) -> int:
         referenced = {ref["path"] for ref in state.archives}
+        for session in state.sessions:
+            referenced.update(session["archive_paths"])
         root = self._path("archive")
         return sum(str(path.relative_to(self.directory)) not in referenced for path in root.rglob("*.json")) if root.exists() else 0
 
     def purge(self) -> list[str]:
         """Called only after a durable new empty epoch has been committed."""
         failed = []
-        for name in ("archive", "migration", "history.json"):
+        for name in ("archive", "migration", "sessions", "history.json"):
             path = self.directory / name
             if not path.exists() and not path.is_symlink():
                 continue

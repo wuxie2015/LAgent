@@ -19,7 +19,7 @@ from src.common.config import Settings
 from src.common.logging_config import get_logger
 from src.service.memory_extractor import ModelMemoryExtractor
 from src.service.memory_store import JsonMemoryStore
-from src.service.ollama import OllamaClient
+from src.application.cli import _model_client
 
 
 class CountingExtractor(ModelMemoryExtractor):
@@ -52,7 +52,7 @@ def main():
     logger.addHandler(handler)
     print('diagnostics:', output, flush=True)
     settings = Settings.from_env()
-    extractor = CountingExtractor(OllamaClient(settings.ollama_host, settings.memory_model or settings.model,
+    extractor = CountingExtractor(_model_client(settings, model=settings.memory_model or settings.model,
                                              timeout=settings.memory_policy.maintenance_timeout, json_mode=True),
                                   settings.memory_policy.extraction_max_chars)
     with JsonMemoryStore(copied) as store:

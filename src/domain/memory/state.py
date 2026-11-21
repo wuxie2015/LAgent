@@ -54,6 +54,9 @@ class MemoryState:
     forgotten: list[dict] = field(default_factory=list)
     maintenance: dict = field(default_factory=lambda: {"pending_turn_ids": [], "last_error_code": None})
     migration: dict | None = None
+    session_id: str = field(default_factory=lambda: uid("session"))
+    session_started_at: str = field(default_factory=now)
+    sessions: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -63,6 +66,11 @@ class MemoryState:
         try:
             if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
                 raise ValueError("不支持的记忆schema_version")
+            data = dict(data)
+            # Give legacy snapshots a stable identity before the first rollover.
+            data.setdefault("session_id", "session_" + digest({
+                "epoch": data.get("memory_epoch"), "created_at": data.get("created_at")})[:32])
+            data.setdefault("session_started_at", data.get("created_at", now()))
             state = cls(**data)
             state.validate()
             return state
@@ -75,6 +83,11 @@ class MemoryState:
             raise ValueError("revision/sequence无效")
         if not isinstance(self.memory_epoch, str) or not self.memory_epoch:
             raise ValueError("epoch无效")
+        if not isinstance(self.session_id, str) or not self.session_id:
+            raise ValueError("session_id无效")
+        if not isinstance(self.session_started_at, str) or datetime.fromisoformat(
+                self.session_started_at.replace("Z", "+00:00")).tzinfo is None:
+            raise ValueError("session开始时间无效")
         if not isinstance(self.scope, dict) or not isinstance(self.scope.get("id"), str):
             raise ValueError("scope无效")
         for name in ("recent_turns", "facts", "tasks", "archives", "forgotten"):
@@ -145,3 +158,17 @@ class MemoryState:
         for item in self.forgotten:
             if not isinstance(item.get("key"), str) or type(item.get("through_sequence")) is not int:
                 raise ValueError("遗忘标记无效")
+        session_ids = set()
+        if not isinstance(self.sessions, list):
+            raise ValueError("session记录无效")
+        for ref in self.sessions:
+            if not isinstance(ref, dict) or not {"session_id", "path", "hash", "epoch", "archive_paths"} <= set(ref):
+                raise ValueError("session引用无效")
+            if (not isinstance(ref["session_id"], str) or ref["session_id"] == self.session_id
+                    or ref["session_id"] in session_ids):
+                raise ValueError("session引用重复或无效")
+            if (not all(isinstance(ref[key], str) for key in ("path", "hash", "epoch"))
+                    or not isinstance(ref["archive_paths"], list)
+                    or any(not isinstance(path, str) for path in ref["archive_paths"])):
+                raise ValueError("session引用字段无效")
+            session_ids.add(ref["session_id"])
