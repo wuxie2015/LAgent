@@ -62,6 +62,8 @@ class Settings:
     ollama_api_key: str = field(default="", repr=False)
     ollama_verify_ssl: bool = True
     ollama_num_ctx: int | None = None
+    ollama_num_predict: int | None = None
+    ollama_think: bool | None = None
     ollama_timeout: int = 600
     multimodal_enabled: bool = True
     image_max_edge: int = 1536
@@ -95,6 +97,8 @@ class Settings:
             ollama_api_key=os.getenv("OLLAMA_API_KEY", "").strip(),
             ollama_verify_ssl=_boolean("OLLAMA_VERIFY_SSL", True),
             ollama_num_ctx=_optional_positive_int("OLLAMA_NUM_CTX"),
+            ollama_num_predict=_optional_positive_int("OLLAMA_NUM_PREDICT"),
+            ollama_think=_optional_boolean("OLLAMA_THINK"),
             ollama_timeout=_bounded_int("OLLAMA_TIMEOUT", 600, 1, 3600),
             multimodal_enabled=_boolean("MULTIMODAL_ENABLED", True),
             image_max_edge=_bounded_int("IMAGE_MAX_EDGE", 1536, 256, 4096),
@@ -162,6 +166,15 @@ def _boolean(name: str, default: bool) -> bool:
     if value not in {"true", "false", "1", "0"}:
         raise ValueError(f"{name}必须是true或false")
     return value in {"true", "1"}
+
+
+def _optional_boolean(name: str) -> bool | None:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    if raw not in {"true", "false", "1", "0"}:
+        raise ValueError(f"{name}必须是true、false或auto")
+    return raw in {"true", "1"}
 
 
 def _memory_directory() -> Path:

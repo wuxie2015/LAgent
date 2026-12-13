@@ -60,6 +60,8 @@ def _model_client(settings, *, model=None, timeout=None, json_mode=False, media_
                         api_key=settings.ollama_api_key,
                         verify_ssl=settings.ollama_verify_ssl,
                         num_ctx=settings.ollama_num_ctx,
+                        num_predict=settings.ollama_num_predict,
+                        think=settings.ollama_think,
                         media_store=media_store)
 
 

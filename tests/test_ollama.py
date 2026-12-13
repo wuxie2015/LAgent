@@ -148,6 +148,36 @@ class OllamaErrorTests(unittest.TestCase):
         self.assertEqual(_model_client(custom).timeout, 900)
         self.assertEqual(_model_client(custom, timeout=45).timeout, 45)
 
+    def test_num_predict_and_think_options(self):
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        env = {
+            "MODEL_PROVIDER": "ollama",
+            "OLLAMA_NUM_CTX": "32768",
+            "OLLAMA_NUM_PREDICT": "4096",
+            "OLLAMA_THINK": "false",
+        }
+        with patch.dict("os.environ", env, clear=True), patch("src.common.config._load_dotenv"):
+            settings = Settings.from_env()
+        self.assertEqual(settings.ollama_num_predict, 4096)
+        self.assertIs(settings.ollama_think, False)
+        client = _model_client(settings)
+        with patch("src.service.ollama.urlopen", side_effect=lambda *a, **k: Response(b'{"message":{"content":"ok"}}')) as req:
+            client.chat([], [])
+            payload = json.loads(req.call_args.args[0].data)
+            self.assertEqual(payload["options"], {"num_ctx": 32768, "num_predict": 4096})
+            self.assertIs(payload["think"], False)
+        with patch.dict("os.environ", {"OLLAMA_THINK": "auto"}, clear=True), patch("src.common.config._load_dotenv"):
+            self.assertIsNone(Settings.from_env().ollama_think)
+        with patch.dict("os.environ", {"OLLAMA_THINK": "maybe"}, clear=True), patch("src.common.config._load_dotenv"):
+            with self.assertRaisesRegex(ValueError, "OLLAMA_THINK"):
+                Settings.from_env()
+
     def test_num_ctx_is_included_in_chat_and_structured_options(self):
         class Response(io.BytesIO):
             def __enter__(self):

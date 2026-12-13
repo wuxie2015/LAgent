@@ -53,7 +53,7 @@ GEMINI_API_KEY=你的实际密钥
 
 主对话、技能匹配、子 Agent、记忆提取和计划任务的模型请求使用选定后端。`MEMORY_MODEL` 可指定同一后端中的独立记忆模型，留空使用主模型。Gemini 使用官方 Interactions API，工具在本机执行，模型请求包含相关对话、工具定义和工具结果。API Key 通过请求头发送，配置文件保持 Git 忽略。
 
-切换 Ollama 时设置 `MODEL_PROVIDER=ollama`，并配置 `OLLAMA_HOST` 和 `OLLAMA_MODEL`。若 Ollama 通过带认证或自签名 HTTPS 证书的反向代理访问，可在本机 `.env` 额外设置 `OLLAMA_API_KEY`（以 `Authorization: Bearer <token>` 请求头发送）和 `OLLAMA_VERIFY_SSL=false`（跳过自签名证书校验）；若服务端默认上下文窗口过小，可设置 `OLLAMA_NUM_CTX`（例如 `32768`）统一指定请求的 `options.num_ctx`。
+切换 Ollama 时设置 `MODEL_PROVIDER=ollama`，并配置 `OLLAMA_HOST` 和 `OLLAMA_MODEL`。若 Ollama 通过带认证或自签名 HTTPS 证书的反向代理访问，可在本机 `.env` 额外设置 `OLLAMA_API_KEY`（以 `Authorization: Bearer <token>` 请求头发送）和 `OLLAMA_VERIFY_SSL=false`（跳过自签名证书校验）；若服务端默认上下文窗口过小，可设置 `OLLAMA_NUM_CTX`（例如 `32768`）统一指定请求的 `options.num_ctx`。此外可通过 `OLLAMA_TIMEOUT`（默认 `600` 秒）、`OLLAMA_NUM_PREDICT`（限制单轮最大生成 Token 数，防思考模型长循环超时）和 `OLLAMA_THINK`（`auto`/`true`/`false`，设为 `false` 可显著提速）控制推理耗时与上下文开销。
 
 安装项目依赖（包含 Tavily HTTPS 证书校验所需的 `certifi`，以及多模态所需的 `Pillow`、`pymupdf`、`faster-whisper`）：
 

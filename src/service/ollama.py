@@ -27,6 +27,8 @@ class OllamaClient:
         api_key: str = "",
         verify_ssl: bool = True,
         num_ctx: int | None = None,
+        num_predict: int | None = None,
+        think: bool | None = None,
         media_store=None,
     ) -> None:
         self.host = host.rstrip("/")
@@ -36,10 +38,12 @@ class OllamaClient:
         self.api_key = api_key.strip()
         self.verify_ssl = verify_ssl
         self.num_ctx = num_ctx
+        self.num_predict = num_predict
+        self.think = think
         self.media_store = media_store
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
-        return self._chat(messages, tools, "json" if self.json_mode else None)
+        return self._chat(messages, tools, "json" if self.json_mode else None, think=self.think)
 
     def chat_structured(self, messages: list[dict[str, Any]], schema: dict) -> dict[str, Any]:
         # Ollama cloud does not support schema-constrained decoding.
@@ -88,6 +92,8 @@ class OllamaClient:
             options["temperature"] = 0
         if self.num_ctx is not None:
             options["num_ctx"] = self.num_ctx
+        if self.num_predict is not None:
+            options["num_predict"] = self.num_predict
         body: dict[str, Any] = {
             "model": self.model,
             "messages": wire_messages,

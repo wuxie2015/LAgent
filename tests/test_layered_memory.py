@@ -202,6 +202,39 @@ class LayeredMemoryTests(unittest.TestCase):
         self.assertIn("exit_code", context[-1]["content"])
         self.assertNotIn("旧问题", json.dumps(context, ensure_ascii=False))
 
+    def test_historical_multi_batch_and_older_active_tools_are_compacted(self):
+        memory = MemoryManager("system", policy=MemoryPolicy(context_max_chars=48000, tool_context_max_chars=2000))
+        # Historical turn with 3 tool batches and a huge write_file argument.
+        memory.begin_turn("历史多轮工具任务")
+        for idx in range(3):
+            args = {"command": "echo " + ("a" * 1500)} if idx == 2 else {"command": f"ls {idx}"}
+            mid = memory.append_message({"role": "assistant", "tool_calls": [{"function": {"name": "shell", "arguments": args}}]})
+            eid = memory.record_tool_starts([("shell", args)], mid)[0]
+            memory.record_tool_result(eid, "shell", args, {"exit_code": 0, "stdout": f"hist-{idx}-" + ("z" * 1800)})
+        memory.append_message({"role": "assistant", "content": "历史任务完成"})
+        memory.finish_turn("completed")
+
+        # Active turn with 4 tool batches: first 2 should compact to ~400 chars, last 2 stay full (<=2000).
+        memory.begin_turn("当前多轮任务")
+        for idx in range(4):
+            args = {"command": f"step {idx}"}
+            mid = memory.append_message({"role": "assistant", "tool_calls": [{"function": {"name": "shell", "arguments": args}}]})
+            eid = memory.record_tool_starts([("shell", args)], mid)[0]
+            memory.record_tool_result(eid, "shell", args, {"exit_code": 0, "stdout": f"cur-{idx}-" + ("q" * 1500)})
+
+        context = memory.build_context([])
+        rendered = json.dumps(context, ensure_ascii=False)
+        self.assertIn("前序已执行工具已省略", rendered)
+        # Huge historical argument was compacted well below 1500 chars.
+        self.assertNotIn("a" * 800, rendered)
+        # In active turn, earlier tool batch (step 0) is truncated while latest batch (step 3) keeps full stdout.
+        tool_msgs = [m["content"] for m in context if m["role"] == "tool"]
+        cur0 = next(t for t in tool_msgs if "step 0" in t)
+        cur3 = next(t for t in tool_msgs if "cur-3-" in t)
+        self.assertIn("context_truncated", cur0)
+        self.assertNotIn("context_truncated", cur3)
+        self.assertIn("q" * 1500, cur3)
+
     def test_capacity_error_never_silently_truncates_user(self):
         memory = MemoryManager("system", policy=MemoryPolicy(context_max_chars=1000))
         memory.begin_turn("用户" * 10000)

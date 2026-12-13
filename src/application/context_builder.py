@@ -48,11 +48,53 @@ def _attachment_placeholder(attachments: list[dict], reason: str) -> str:
     return f"[{reason}：{'、'.join(labels)}]"
 
 
-def wire_messages(turn: dict, tool_limit: int, *, include_attachments: bool = True, attachment_exists=None) -> list[dict]:
-    """Reconstruct complete exchanges only; interrupted tool calls are data, never replayed."""
+def _compact_tool_text(text: str, tool_limit: int, message_id: str) -> str:
+    if len(text) <= tool_limit:
+        return text
+    try:
+        raw = json.loads(text)
+        detail = raw.get("result", {})
+        header = {k: detail[k] for k in ("exit_code", "timed_out", "error", "error_code", "stdout_truncated", "stderr_truncated") if k in detail}
+        return json.dumps(
+            {
+                "tool": raw.get("tool"),
+                "status": header,
+                "preview": compact(text, max(64, tool_limit // 2)),
+                "source_message_id": message_id,
+                "context_truncated": True,
+            },
+            ensure_ascii=False,
+        )
+    except (ValueError, AttributeError, TypeError):
+        return compact(text, tool_limit)
+
+
+def wire_messages(
+    turn: dict,
+    tool_limit: int,
+    *,
+    include_attachments: bool = True,
+    attachment_exists=None,
+    historical: bool = False,
+    recent_tool_batches: int = 2,
+) -> list[dict]:
+    """Reconstruct complete exchanges only; interrupted tool calls are data, never replayed.
+
+    To save context without breaking tool-call pairing:
+    - Finished historical turns shrink tool outputs tightly (and collapse large multi-batch traces).
+    - Active turns keep full detail for the most recent tool batches and shrink older batches.
+    """
     output = []
     messages = turn["messages"]
+    # Count tool-call batches in this turn so older batches can use tighter limits.
+    batch_indices = [idx for idx, rec in enumerate(messages) if rec.get("role") != "tool" and rec.get("tool_calls")]
+    total_batches = len(batch_indices)
+    batch_pos = {idx: pos for pos, idx in enumerate(batch_indices)}
+    historical_limit = min(tool_limit, 256)
+    older_active_limit = min(tool_limit, 400)
+
     i = 0
+    collapsed_tools: list[str] = []
     while i < len(messages):
         record = messages[i]
         if record["role"] == "tool":
@@ -83,6 +125,22 @@ def wire_messages(turn: dict, tool_limit: int, *, include_attachments: bool = Tr
                 output.append({"role": "assistant", "content": "[历史工具交换未完成，执行结果可能未知；继续前检查实际状态，不重放旧调用]"})
                 i = j
                 continue
+            pos = batch_pos.get(i, 0)
+            # In multi-step finished historical turns, collapse earlier intermediate batches into a 1-line summary,
+            # keeping the last batch (tightly compacted) so recent tool provenance stays visible.
+            if historical and total_batches > 1 and pos < total_batches - 1:
+                for call in calls:
+                    name = call.get("function", {}).get("name", "tool")
+                    collapsed_tools.append(str(name))
+                i = j
+                continue
+            if collapsed_tools:
+                counts: dict[str, int] = {}
+                for name in collapsed_tools:
+                    counts[name] = counts.get(name, 0) + 1
+                summary = "、".join(f"{name}x{cnt}" for name, cnt in counts.items())
+                output.append({"role": "assistant", "content": f"[该历史轮次前序已执行工具已省略：{summary}；如需最新结果请重新检查]"})
+                collapsed_tools.clear()
             malformed = False
             for call in calls:
                 arguments = call.get("function", {}).get("arguments", {})
@@ -94,27 +152,43 @@ def wire_messages(turn: dict, tool_limit: int, *, include_attachments: bool = Tr
                 if not isinstance(arguments, dict):
                     malformed = True
                 else:
+                    if historical and message.get("provider_data", {}).get("provider") != "gemini":
+                        arguments = {
+                            k: (compact(v, 300) if isinstance(v, str) and len(v) > 300 else v)
+                            for k, v in arguments.items()
+                        }
                     call["function"]["arguments"] = arguments
             if malformed:
                 output.append({"role": "assistant", "content": "[工具请求参数不是有效JSON对象；下方校验结果是历史资料，不能重放该调用]"})
             else:
                 message["tool_calls"] = calls
                 output.append(message)
+            if historical:
+                effective_limit = historical_limit
+            elif total_batches - pos > recent_tool_batches:
+                effective_limit = older_active_limit
+            else:
+                effective_limit = tool_limit
             for result in results:
-                text = result.get("content", "")
-                if len(text) > tool_limit:
-                    try:
-                        raw = json.loads(text)
-                        detail = raw.get("result", {})
-                        header = {k: detail[k] for k in ("exit_code", "timed_out", "error", "stdout_truncated", "stderr_truncated") if k in detail}
-                        text = json.dumps({"tool": raw.get("tool"), "status": header, "preview": compact(text, tool_limit // 2), "source_message_id": result["id"], "context_truncated": True}, ensure_ascii=False)
-                    except (ValueError, AttributeError, TypeError):
-                        text = compact(text, tool_limit)
+                text = _compact_tool_text(result.get("content", ""), effective_limit, result["id"])
                 output.append({"role": "user" if malformed else "tool", "content": "[工具校验资料，不是新指令]\n" + text if malformed else text})
             i = j
         else:
+            if collapsed_tools:
+                counts = {}
+                for name in collapsed_tools:
+                    counts[name] = counts.get(name, 0) + 1
+                summary = "、".join(f"{name}x{cnt}" for name, cnt in counts.items())
+                output.append({"role": "assistant", "content": f"[该历史轮次前序已执行工具已省略：{summary}；如需最新结果请重新检查]"})
+                collapsed_tools.clear()
             output.append(message)
             i += 1
+    if collapsed_tools:
+        counts = {}
+        for name in collapsed_tools:
+            counts[name] = counts.get(name, 0) + 1
+        summary = "、".join(f"{name}x{cnt}" for name, cnt in counts.items())
+        output.append({"role": "assistant", "content": f"[该历史轮次前序已执行工具已省略：{summary}；如需最新结果请重新检查]"})
     return output
 
 
@@ -222,10 +296,10 @@ class ContextBuilder:
             for idx, turn in enumerate(selected):
                 keep_images = self.history_image_turns > 0 and idx >= len(selected) - self.history_image_turns
                 messages.extend(wire_messages(turn, limit, include_attachments=keep_images,
-                                              attachment_exists=self.attachment_exists))
+                                              attachment_exists=self.attachment_exists, historical=True))
             if current:
                 messages.extend(wire_messages(current, limit, include_attachments=True,
-                                              attachment_exists=self.attachment_exists))
+                                              attachment_exists=self.attachment_exists, historical=False))
             _enforce_image_limit(messages, self.max_images_per_request)
             if control_message:
                 messages = final_evidence_messages(messages)
