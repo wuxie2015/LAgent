@@ -62,6 +62,21 @@ class Settings:
     ollama_api_key: str = field(default="", repr=False)
     ollama_verify_ssl: bool = True
     ollama_num_ctx: int | None = None
+    multimodal_enabled: bool = True
+    image_max_edge: int = 1536
+    image_max_bytes: int = 10_485_760
+    multimodal_max_images_per_request: int = 4
+    multimodal_history_image_turns: int = 1
+    pdf_max_bytes: int = 20_971_520
+    pdf_max_render_pages: int = 3
+    stt_provider: str = "faster_whisper"
+    stt_model: str = "base"
+    stt_language: str = ""
+    stt_device: str = "cpu"
+    stt_compute_type: str = "int8"
+    voice_max_record_seconds: int = 120
+    tts_enabled: bool = False
+    tts_voice: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -79,6 +94,21 @@ class Settings:
             ollama_api_key=os.getenv("OLLAMA_API_KEY", "").strip(),
             ollama_verify_ssl=_boolean("OLLAMA_VERIFY_SSL", True),
             ollama_num_ctx=_optional_positive_int("OLLAMA_NUM_CTX"),
+            multimodal_enabled=_boolean("MULTIMODAL_ENABLED", True),
+            image_max_edge=_bounded_int("IMAGE_MAX_EDGE", 1536, 256, 4096),
+            image_max_bytes=_bounded_int("IMAGE_MAX_BYTES", 10_485_760, 65_536, 52_428_800),
+            multimodal_max_images_per_request=_bounded_int("MULTIMODAL_MAX_IMAGES_PER_REQUEST", 4, 1, 16),
+            multimodal_history_image_turns=_bounded_int("MULTIMODAL_HISTORY_IMAGE_TURNS", 1, 0, 10),
+            pdf_max_bytes=_bounded_int("PDF_MAX_BYTES", 20_971_520, 65_536, 104_857_600),
+            pdf_max_render_pages=_bounded_int("PDF_MAX_RENDER_PAGES", 3, 1, 10),
+            stt_provider=_stt_provider("STT_PROVIDER", "faster_whisper"),
+            stt_model=os.getenv("STT_MODEL", "base").strip() or "base",
+            stt_language=os.getenv("STT_LANGUAGE", "").strip(),
+            stt_device=os.getenv("STT_DEVICE", "cpu").strip() or "cpu",
+            stt_compute_type=os.getenv("STT_COMPUTE_TYPE", "int8").strip() or "int8",
+            voice_max_record_seconds=_bounded_int("VOICE_MAX_RECORD_SECONDS", 120, 3, 600),
+            tts_enabled=_boolean("TTS_ENABLED", False),
+            tts_voice=os.getenv("TTS_VOICE", "").strip(),
             tavily_api_key=os.getenv("TAVILY_API_KEY") or None,
             search_result_limit=int(os.getenv("SEARCH_RESULT_LIMIT", "5")),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
@@ -203,4 +233,11 @@ def _nonempty(name: str, default: str) -> str:
     value = os.getenv(name, default).strip()
     if not value:
         raise ValueError(f"{name}不能为空")
+    return value
+
+
+def _stt_provider(name: str, default: str) -> str:
+    value = os.getenv(name, default).strip().lower()
+    if value not in {"faster_whisper", "none"}:
+        raise ValueError(f"{name}必须为 faster_whisper 或 none")
     return value

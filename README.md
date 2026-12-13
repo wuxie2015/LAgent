@@ -55,11 +55,19 @@ GEMINI_API_KEY=你的实际密钥
 
 切换 Ollama 时设置 `MODEL_PROVIDER=ollama`，并配置 `OLLAMA_HOST` 和 `OLLAMA_MODEL`。若 Ollama 通过带认证或自签名 HTTPS 证书的反向代理访问，可在本机 `.env` 额外设置 `OLLAMA_API_KEY`（以 `Authorization: Bearer <token>` 请求头发送）和 `OLLAMA_VERIFY_SSL=false`（跳过自签名证书校验）；若服务端默认上下文窗口过小，可设置 `OLLAMA_NUM_CTX`（例如 `32768`）统一指定请求的 `options.num_ctx`。
 
-安装项目依赖（包含 Tavily HTTPS 证书校验所需的 `certifi`）：
+安装项目依赖（包含 Tavily HTTPS 证书校验所需的 `certifi`，以及多模态所需的 `Pillow`、`pymupdf`、`faster-whisper`）：
 
 ```bash
 python3.10 -m pip install -e .
 ```
+
+### 多模态功能（图片、工具读图、PDF 与本机离线语音）
+
+- **发送图片**：在对话中直接拖入/粘贴本机图片路径（如 `/path/to/IMG_1959.JPG 这张图写了什么`，自动识别）或使用 `/img <图片路径> [问题]`（多图用 `--` 分隔：`/img 图1 图2 -- 问题`），或在 macOS 截图/复制图片后直接输入 `/paste [问题]`。预处理后的临时图像仅保存在会话级系统临时目录并在退出时自动清理，**不会**复制到项目工作区或 `memory/`（记忆只记录轻量元数据，不存 Base64）。
+- **工具主动读图**：Agent 与只读子 Agent 可调用 `read_image(path)` 在工作区安全边界内读取项目内图片并进入本轮视觉上下文。
+- **PDF 混合阅读**：直接拖入/粘贴本机 PDF 路径，或输入 `/pdf <PDF路径> [问题]`（只读就地访问，不复制到工作区），或让 Agent 使用 `read_pdf(action="info"|"text"|"render", path=...)`。文字页优先按页抽文本，扫描件或图表页按需渲染为图片进行视觉识别。
+- **本机离线语音**：输入 `/voice` 调用本机 `ffmpeg` 录音并用 `faster-whisper` 离线转写（识别后可回车发送、输入文字修正或 `/cancel` 取消）；直接拖入/粘贴本机音频路径或输入 `/audio <音频路径> [问题]` 离线转写音频文件；输入 `/tts on|off` 开关 macOS `say` 异步语音播报。
+- 相关开关与上限可在 `.env` 中通过 `MULTIMODAL_*`、`IMAGE_*`、`PDF_*`、`STT_*`、`TTS_*` 调整，详见 `.env.example`。
 
 ### 3. 启动 Agent
 

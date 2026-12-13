@@ -21,12 +21,28 @@ def _failure_detail(exc: Exception) -> str:
 
 
 class MemoryManager:
-    def __init__(self, system_prompt: str, store=None, extractor=None, policy: MemoryPolicy | None = None):
+    def __init__(
+        self,
+        system_prompt: str,
+        store=None,
+        extractor=None,
+        policy: MemoryPolicy | None = None,
+        *,
+        max_images_per_request: int = 4,
+        history_image_turns: int = 1,
+        media_store=None,
+    ):
         self.system_prompt = system_prompt
         self.store = store
         self.extractor = extractor
         self.policy = policy or MemoryPolicy()
-        self.builder = ContextBuilder(self.policy)
+        self.media_store = media_store
+        self.builder = ContextBuilder(
+            self.policy,
+            max_images_per_request=max_images_per_request,
+            history_image_turns=history_image_turns,
+            attachment_exists=media_store.exists if media_store is not None else None,
+        )
         self.state = store.load() if store else MemoryState()
         self.notices = []
         self._runtime_messages = {}
@@ -86,20 +102,33 @@ class MemoryManager:
     def current(self):
         return next((t for t in self.state.recent_turns if t["status"] == "running"), None)
 
-    def begin_turn(self, text: str):
+    def begin_turn(self, text: str, attachments: list[dict] | None = None):
         if self.state.maintenance.get("purge_pending"):
             raise StorageError("物理清理尚未完成，不能开始新任务；请重启重试清理")
         if self.current:
             raise MemoryError("已有进行中的轮次")
         candidate = deepcopy(self.state)
-        turn = new_turn(redact(text), candidate.next_sequence)
+        turn = new_turn(redact(text), candidate.next_sequence, attachments=attachments)
         candidate.next_sequence += 1
         if candidate.active_task_id:
             turn["task_ids"] = [candidate.active_task_id]
         candidate.recent_turns.append(turn)
         self._commit(candidate)
-        self._runtime_messages[turn["user_message_id"]] = {"role": "user", "content": text}
+        runtime = {"role": "user", "content": text}
+        if attachments:
+            runtime["attachments"] = deepcopy(attachments)
+        self._runtime_messages[turn["user_message_id"]] = runtime
         return turn["id"]
+
+    def append_attachment_observation(self, attachments: list[dict], note: str) -> str:
+        """Record tool-produced visual attachments as read-only observation data."""
+        return self.append_message({"role": "user", "content": note, "attachments": attachments})
+
+    def current_turn_attachment_count(self) -> int:
+        turn = self.current
+        if not turn:
+            return 0
+        return sum(len(m.get("attachments") or []) for m in turn["messages"])
 
     def append_message(self, message: dict):
         if not self.current:
@@ -219,7 +248,7 @@ class MemoryManager:
         chunks = []
         records = []
         for message in turn["messages"]:
-            message = {k: v for k, v in message.items() if k != "provider_data"}
+            message = {k: v for k, v in message.items() if k not in {"provider_data", "attachments"}}
             text = message.get("content", "")
             if len(json.dumps(message, ensure_ascii=False)) <= limit:
                 records.append(message)

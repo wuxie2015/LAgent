@@ -237,7 +237,7 @@ class JsonMemoryStore:
     def purge(self) -> list[str]:
         """Called only after a durable new empty epoch has been committed."""
         failed = []
-        for name in ("archive", "migration", "sessions", "history.json"):
+        for name in ("archive", "migration", "sessions", "attachments", "history.json"):
             path = self.directory / name
             if not path.exists() and not path.is_symlink():
                 continue

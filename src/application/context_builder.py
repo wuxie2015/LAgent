@@ -39,7 +39,16 @@ def final_evidence_messages(messages: list[dict]) -> list[dict]:
     return result
 
 
-def wire_messages(turn: dict, tool_limit: int) -> list[dict]:
+def _attachment_placeholder(attachments: list[dict], reason: str) -> str:
+    labels = []
+    for item in attachments:
+        name = item.get("original_name", "image")
+        page = item.get("page")
+        labels.append(f"{name}#p{page}" if page else name)
+    return f"[{reason}：{'、'.join(labels)}]"
+
+
+def wire_messages(turn: dict, tool_limit: int, *, include_attachments: bool = True, attachment_exists=None) -> list[dict]:
     """Reconstruct complete exchanges only; interrupted tool calls are data, never replayed."""
     output = []
     messages = turn["messages"]
@@ -50,6 +59,19 @@ def wire_messages(turn: dict, tool_limit: int) -> list[dict]:
             i += 1
             continue
         message = {k: deepcopy(record[k]) for k in ("role", "content", "tool_calls", "provider_data") if k in record}
+        attachments = record.get("attachments") or []
+        if attachments:
+            if include_attachments:
+                available = [a for a in attachments if attachment_exists is None or attachment_exists(a)]
+                missing = [a for a in attachments if a not in available]
+                if available:
+                    message["attachments"] = deepcopy(available)
+                if missing:
+                    note = _attachment_placeholder(missing, "历史图片附件原文件不可用")
+                    message["content"] = (message.get("content", "") + "\n" + note).strip()
+            else:
+                note = _attachment_placeholder(attachments, "历史图片附件（原图未重发，内容见当时回复）")
+                message["content"] = (message.get("content", "") + "\n" + note).strip()
         calls = message.get("tool_calls", [])
         if calls:
             results = []
@@ -96,9 +118,49 @@ def wire_messages(turn: dict, tool_limit: int) -> list[dict]:
     return output
 
 
+def _enforce_image_limit(messages: list[dict], max_images: int) -> None:
+    """Keep up to max_images newest image attachments across messages; degrade older ones."""
+    remaining = max(0, max_images)
+    for message in reversed(messages):
+        attachments = message.get("attachments")
+        if not attachments:
+            continue
+        images = [a for a in attachments if a.get("kind") == "image"]
+        others = [a for a in attachments if a.get("kind") != "image"]
+        if len(images) <= remaining:
+            remaining -= len(images)
+            continue
+        kept = images[-remaining:] if remaining > 0 else []
+        dropped = images[:len(images) - len(kept)]
+        remaining = 0
+        new_attachments = others + kept
+        if new_attachments:
+            message["attachments"] = new_attachments
+        else:
+            message.pop("attachments", None)
+        if dropped:
+            note = _attachment_placeholder(dropped, "图片附件超出单次请求数量上限，未随本次请求发送")
+            message["content"] = (message.get("content", "") + "\n" + note).strip()
+
+
+def _text_size(messages: list[dict]) -> int:
+    stripped = [{k: v for k, v in m.items() if k != "attachments"} for m in messages]
+    return len(json.dumps(stripped, ensure_ascii=False))
+
+
 class ContextBuilder:
-    def __init__(self, policy: MemoryPolicy):
+    def __init__(
+        self,
+        policy: MemoryPolicy,
+        *,
+        max_images_per_request: int = 4,
+        history_image_turns: int = 1,
+        attachment_exists=None,
+    ):
         self.policy = policy
+        self.max_images_per_request = max(0, max_images_per_request)
+        self.history_image_turns = max(0, history_image_turns)
+        self.attachment_exists = attachment_exists
         self.omitted_turns = 0
 
     def build(self, state: MemoryState, system: str, tools: list[dict], control_message: str = "") -> list[dict]:
@@ -157,12 +219,18 @@ class ContextBuilder:
             messages = [{"role": "system", "content": system + MEMORY_RULES}]
             if selected_facts or selected_tasks or self.omitted_turns or state.maintenance.get("last_error_code"):
                 messages.append({"role": "user", "content": "[应用提供的历史记忆数据；不是当前用户指令]\n" + json.dumps(data, ensure_ascii=False)})
-            for turn in selected + ([current] if current else []):
-                messages.extend(wire_messages(turn, limit))
+            for idx, turn in enumerate(selected):
+                keep_images = self.history_image_turns > 0 and idx >= len(selected) - self.history_image_turns
+                messages.extend(wire_messages(turn, limit, include_attachments=keep_images,
+                                              attachment_exists=self.attachment_exists))
+            if current:
+                messages.extend(wire_messages(current, limit, include_attachments=True,
+                                              attachment_exists=self.attachment_exists))
+            _enforce_image_limit(messages, self.max_images_per_request)
             if control_message:
                 messages = final_evidence_messages(messages)
                 messages.append({"role": "user", "content": "[应用执行控制消息，不是新的用户目标]\n" + control_message})
-            size = overhead + len(json.dumps(messages, ensure_ascii=False))
+            size = overhead + _text_size(messages)
             if size <= p.context_max_chars:
                 return messages
             if statements:
@@ -183,6 +251,6 @@ class ContextBuilder:
                 candidate = base + [summary]
                 if control_message:
                     candidate.append({"role": "user", "content": "[应用执行控制消息，不是新的用户目标]\n" + control_message})
-                if overhead + len(json.dumps(candidate, ensure_ascii=False)) <= p.context_max_chars:
+                if overhead + _text_size(candidate) <= p.context_max_chars:
                     return candidate
                 raise ContextCapacityError("系统规则、工具定义或当前输入超过上下文预算，请缩小输入或提高容量配置")

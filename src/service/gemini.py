@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 import certifi
 
 from ..common.logging_config import get_logger
+from ..common.media import MediaError
 from ..domain.memory.privacy import redact
 
 
@@ -36,13 +37,14 @@ def _compact_schema(schema):
 class GeminiClient:
     endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
-    def __init__(self, api_key: str, model: str, timeout: int = 180, json_mode: bool = False):
+    def __init__(self, api_key: str, model: str, timeout: int = 180, json_mode: bool = False, media_store=None):
         if not api_key:
             raise ValueError("请先在本机 .env 中配置 GEMINI_API_KEY")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
         self.json_mode = json_mode
+        self.media_store = media_store
 
     def chat(self, messages, tools):
         output_format = {"type": "text", "mime_type": "application/json"} if self.json_mode else None
@@ -60,7 +62,23 @@ class GeminiClient:
             if role == "system":
                 system.append(content)
             elif role == "user":
-                history.append({"type": "user_input", "content": content})
+                attachments = message.get("attachments") or []
+                image_atts = [att for att in attachments if att.get("kind") == "image"]
+                if image_atts:
+                    if self.media_store is None:
+                        raise GeminiError("当前模型客户端未配置附件存储，无法加载图片")
+                    blocks = []
+                    if content:
+                        blocks.append({"type": "text", "text": content})
+                    for att in image_atts:
+                        try:
+                            mime_type, encoded = self.media_store.load_base64(att)
+                        except MediaError as exc:
+                            raise GeminiError(str(exc)) from exc
+                        blocks.append({"type": "image", "data": encoded, "mime_type": mime_type})
+                    history.append({"type": "user_input", "content": blocks})
+                else:
+                    history.append({"type": "user_input", "content": content})
             elif role == "assistant":
                 provider = message.get("provider_data", {})
                 calls = message.get("tool_calls") or []

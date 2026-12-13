@@ -1,11 +1,37 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, TypedDict
 
 from .state import now, uid
 
 
 NON_COMPLETION_TOOLS = {"skill_search", "ask_user"}
+ATTACHMENT_KINDS = {"image"}
+
+
+def validate_attachments(attachments: Any) -> list[dict[str, Any]]:
+    if not isinstance(attachments, list):
+        raise ValueError("附件列表格式无效")
+    validated: list[dict[str, Any]] = []
+    for item in attachments:
+        if not isinstance(item, dict):
+            raise ValueError("附件项格式无效")
+        if item.get("kind") not in ATTACHMENT_KINDS:
+            raise ValueError("不支持的附件类型")
+        for key in ("id", "mime_type", "path", "source", "original_name", "sha256"):
+            if not isinstance(item.get(key), str) or not item[key]:
+                raise ValueError(f"附件缺少有效字段 {key}")
+        rel = Path(item["path"])
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError("附件路径必须为安全相对路径")
+        if type(item.get("size_bytes")) is not int or item["size_bytes"] <= 0:
+            raise ValueError("附件大小无效")
+        for opt in ("width", "height", "page"):
+            if opt in item and item[opt] is not None and (type(item[opt]) is not int or item[opt] < 1):
+                raise ValueError(f"附件字段 {opt} 无效")
+        validated.append(dict(item))
+    return validated
 
 
 class MessageRecord(TypedDict, total=False):
@@ -13,6 +39,7 @@ class MessageRecord(TypedDict, total=False):
     role: str
     created_at: str
     content: str
+    attachments: list[dict[str, Any]]
     tool_calls: list[dict[str, Any]]
     tool_call_id: str
     provider_data: dict
@@ -52,12 +79,17 @@ def message_record(message: dict) -> MessageRecord:
     if "provider_data" in message and not isinstance(message["provider_data"], dict):
         raise ValueError("模型原始轨迹格式无效")
     record = {k: message[k] for k in ("role", "content", "tool_calls", "tool_call_id", "provider_data") if k in message}
+    if message.get("attachments"):
+        record["attachments"] = validate_attachments(message["attachments"])
     record.update(id=uid("msg"), created_at=now())
     return record
 
 
-def new_turn(text: str, sequence: int) -> ConversationTurn:
-    message = message_record({"role": "user", "content": text})
+def new_turn(text: str, sequence: int, attachments: list[dict[str, Any]] | None = None) -> ConversationTurn:
+    payload: dict[str, Any] = {"role": "user", "content": text}
+    if attachments:
+        payload["attachments"] = attachments
+    message = message_record(payload)
     return {
         "id": uid("turn"), "sequence": sequence, "status": "running",
         "started_at": now(), "ended_at": None, "user_message_id": message["id"],
@@ -84,6 +116,8 @@ def validate_turn(turn: dict) -> None:
             raise ValueError("消息ID或内容无效")
         if "provider_data" in message and not isinstance(message["provider_data"], dict):
             raise ValueError("模型原始轨迹格式无效")
+        if "attachments" in message:
+            validate_attachments(message["attachments"])
         ids.add(message["id"])
         calls = message.get("tool_calls", [])
         if not isinstance(calls, list) or any(not isinstance(c, dict) or not isinstance(c.get("function"), dict) for c in calls):

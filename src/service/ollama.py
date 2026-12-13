@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 import certifi
 
 from ..common.logging_config import get_logger
+from ..common.media import MediaError
 from ..domain.memory.privacy import redact
 
 
@@ -26,6 +27,7 @@ class OllamaClient:
         api_key: str = "",
         verify_ssl: bool = True,
         num_ctx: int | None = None,
+        media_store=None,
     ) -> None:
         self.host = host.rstrip("/")
         self.model = model
@@ -34,6 +36,7 @@ class OllamaClient:
         self.api_key = api_key.strip()
         self.verify_ssl = verify_ssl
         self.num_ctx = num_ctx
+        self.media_store = media_store
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         return self._chat(messages, tools, "json" if self.json_mode else None)
@@ -50,9 +53,36 @@ class OllamaClient:
             return ssl.create_default_context(cafile=certifi.where())
         return ssl._create_unverified_context()
 
+    def _encode_messages(self, messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+        wire: list[dict[str, Any]] = []
+        image_count = 0
+        for message in messages:
+            attachments = message.get("attachments") or []
+            clean = {k: v for k, v in message.items() if k != "attachments"}
+            images = list(clean.get("images") or [])
+            for att in attachments:
+                if att.get("kind") != "image":
+                    continue
+                if self.media_store is None:
+                    raise OllamaError("当前模型客户端未配置附件存储，无法加载图片")
+                try:
+                    _, encoded = self.media_store.load_base64(att)
+                except MediaError as exc:
+                    raise OllamaError(str(exc)) from exc
+                images.append(encoded)
+                image_count += 1
+            if images:
+                clean["images"] = images
+            wire.append(clean)
+        return wire, image_count
+
     def _chat(self, messages, tools, output_format, think=None):
         logger = get_logger()
-        logger.info("ollama_request model=%s messages=%d tools=%d", self.model, len(messages), len(tools))
+        wire_messages, image_count = self._encode_messages(messages)
+        logger.info(
+            "ollama_request model=%s messages=%d tools=%d images=%d",
+            self.model, len(wire_messages), len(tools), image_count,
+        )
         options: dict[str, Any] = {}
         if output_format:
             options["temperature"] = 0
@@ -60,7 +90,7 @@ class OllamaClient:
             options["num_ctx"] = self.num_ctx
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": wire_messages,
             "tools": tools,
             "stream": False,
         }
