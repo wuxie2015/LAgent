@@ -22,7 +22,7 @@ class OllamaClient:
         self,
         host: str,
         model: str,
-        timeout: int = 180,
+        timeout: int = 600,
         json_mode: bool = False,
         api_key: str = "",
         verify_ssl: bool = True,

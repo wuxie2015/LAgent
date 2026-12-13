@@ -437,6 +437,50 @@ class MemoryManager:
         self.notices.clear()
         return self.state.session_id
 
+    def resume_session(self, session_id: str) -> str:
+        target_id = (session_id or "").strip()
+        if not target_id:
+            raise MemoryError("会话 ID 不能为空")
+        if self.current:
+            raise MemoryError("活动轮次不能切换会话")
+        if self.state.maintenance.get("purge_pending"):
+            raise StorageError("物理清理尚未完成，不能恢复会话")
+        if target_id == self.state.session_id:
+            self._runtime_messages.clear()
+            return self.state.session_id
+        if self.store is None:
+            raise MemoryError("记忆持久化未启用，无法恢复历史会话")
+        target_ref = next((ref for ref in self.state.sessions if ref["session_id"] == target_id), None)
+        if target_ref is None:
+            raise MemoryError(f"未找到会话：{target_id}")
+        snapshot = self.store.load_session(target_ref)
+        sessions = [deepcopy(ref) for ref in self.state.sessions if ref["session_id"] != target_id]
+        if self.state.recent_turns or self.state.tasks or self.state.archives:
+            sessions.append(self.store.archive_session(self.state))
+        candidate = MemoryState(
+            revision=self.state.revision,
+            memory_epoch=self.state.memory_epoch,
+            created_at=self.state.created_at,
+            scope=deepcopy(self.state.scope),
+            next_sequence=max(self.state.next_sequence, snapshot.get("next_sequence", 1)),
+            recent_turns=deepcopy(snapshot.get("recent_turns", [])),
+            facts=deepcopy(self.state.facts),
+            tasks=deepcopy(snapshot.get("tasks", [])),
+            active_task_id=snapshot.get("active_task_id"),
+            compaction=deepcopy(snapshot.get("compaction", {"jobs": [], "receipts": []})),
+            archives=deepcopy(snapshot.get("archives", [])),
+            forgotten=deepcopy(self.state.forgotten),
+            maintenance=deepcopy(snapshot.get("maintenance", {"pending_turn_ids": [], "last_error_code": None})),
+            migration=deepcopy(self.state.migration),
+            session_id=snapshot["session_id"],
+            session_started_at=snapshot["session_started_at"],
+            sessions=sessions,
+        )
+        self._commit(candidate)
+        self._runtime_messages.clear()
+        self.notices.clear()
+        return self.state.session_id
+
     def forget_fact(self, fact_id: str):
         candidate = deepcopy(self.state)
         fact = next((f for f in candidate.facts if f["id"] == fact_id), None)

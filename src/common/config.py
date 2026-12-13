@@ -62,6 +62,7 @@ class Settings:
     ollama_api_key: str = field(default="", repr=False)
     ollama_verify_ssl: bool = True
     ollama_num_ctx: int | None = None
+    ollama_timeout: int = 600
     multimodal_enabled: bool = True
     image_max_edge: int = 1536
     image_max_bytes: int = 10_485_760
@@ -94,6 +95,7 @@ class Settings:
             ollama_api_key=os.getenv("OLLAMA_API_KEY", "").strip(),
             ollama_verify_ssl=_boolean("OLLAMA_VERIFY_SSL", True),
             ollama_num_ctx=_optional_positive_int("OLLAMA_NUM_CTX"),
+            ollama_timeout=_bounded_int("OLLAMA_TIMEOUT", 600, 1, 3600),
             multimodal_enabled=_boolean("MULTIMODAL_ENABLED", True),
             image_max_edge=_bounded_int("IMAGE_MAX_EDGE", 1536, 256, 4096),
             image_max_bytes=_bounded_int("IMAGE_MAX_BYTES", 10_485_760, 65_536, 52_428_800),

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import argparse
 from contextlib import ExitStack
 import json
 import shlex
 import sqlite3
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,7 +14,13 @@ from .memory_manager import MemoryManager
 from .subagent import SubagentRunner
 from ..tools.delegate_task import DelegateTaskTool
 from ..common import Settings, configure_logging, load_system_prompt
-from ..common.media import MediaError, MediaStore, capture_clipboard_image, extract_inline_media_paths
+from ..common.media import (
+    MediaError,
+    MediaStore,
+    capture_clipboard_image,
+    extract_inline_media_paths,
+    extract_user_mentioned_directories,
+)
 from ..domain import ModelExecutionEvent, ToolExecutionEvent
 from ..domain.memory import MemoryError
 from ..domain.memory.state import StorageError
@@ -43,12 +51,12 @@ def _enable_line_editing() -> None:
         pass
 
 
-def _model_client(settings, *, model=None, timeout=180, json_mode=False, media_store=None):
+def _model_client(settings, *, model=None, timeout=None, json_mode=False, media_store=None):
     if settings.model_provider == "gemini":
         return GeminiClient(settings.gemini_api_key, model or settings.model,
-                            timeout=timeout, json_mode=json_mode, media_store=media_store)
+                            timeout=180 if timeout is None else timeout, json_mode=json_mode, media_store=media_store)
     return OllamaClient(settings.ollama_host, model or settings.model,
-                        timeout=timeout, json_mode=json_mode,
+                        timeout=settings.ollama_timeout if timeout is None else timeout, json_mode=json_mode,
                         api_key=settings.ollama_api_key,
                         verify_ssl=settings.ollama_verify_ssl,
                         num_ctx=settings.ollama_num_ctx,
@@ -431,7 +439,60 @@ def parse_voice_input(
     return None
 
 
-HELP = """/reset 清除短期对话（保留事实和任务，不影响计划任务）；/exit 退出。
+def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="lin-agent", add_help=True)
+    parser.add_argument(
+        "-s", "--session",
+        default="",
+        help="恢复指定的 session ID 继续上次对话",
+    )
+    return parser.parse_args([] if argv is None else list(argv))
+
+
+def _print_exit(session_id: str | None, *, leading_newline: bool = False) -> None:
+    prefix = "\n" if leading_newline else ""
+    if session_id:
+        print(f"{prefix}当前会话 ID：{session_id}")
+        print(f"下次继续本次对话请运行：./run.sh --session {session_id}")
+        print("再见。")
+    else:
+        print(f"{prefix}再见。")
+
+
+def session_command(text: str, memory: MemoryManager) -> bool:
+    parts = text.split()
+    if not parts or parts[0] != "/session":
+        return False
+    if len(parts) == 1:
+        info = {
+            "current_session_id": memory.state.session_id,
+            "recent_turns": len(memory.state.recent_turns),
+            "history_sessions": [
+                {
+                    "session_id": ref["session_id"],
+                    "turns": ref.get("turns", 0),
+                    "started_at": ref.get("started_at"),
+                    "ended_at": ref.get("ended_at"),
+                }
+                for ref in memory.state.sessions[-10:]
+            ],
+        }
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return True
+    if len(parts) == 3 and parts[1] == "use":
+        resumed = memory.resume_session(parts[2])
+        active_tasks = sum(1 for t in memory.state.tasks if t["status"] not in {"completed", "cancelled"})
+        print(
+            f"[记忆] 已切换到会话：{resumed}，最近对话 {len(memory.state.recent_turns)} 轮，"
+            f"未完成任务 {active_tasks} 项，长期事实 {len(memory.state.facts)} 条。"
+        )
+        return True
+    print("用法：/session 查看当前与历史会话；/session use <session_id> 切换到指定会话。")
+    return True
+
+
+HELP = """/reset 清除短期对话（保留事实和任务，不影响计划任务）；/exit 退出并显示当前 session ID。
+/session 查看当前与历史会话；/session use <id> 切换会话（启动时可用 ./run.sh --session <id> 继续对话）。
 /img <路径> [问题] 发送本地图片（多图用 -- 分隔）；/paste [问题] 发送剪贴板图片。
 /pdf <路径> [问题] 加载本地 PDF 文档供阅读与视觉查看。
 /voice 本机录音并离线转写发送；/audio <路径> [问题] 离线转写音频文件；/tts on|off 开关语音播报。
@@ -442,9 +503,10 @@ HELP = """/reset 清除短期对话（保留事实和任务，不影响计划任
 /schedule list|now|history [id]|get <id>|pause|resume|cancel <id> 管理计划任务。"""
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     _enable_line_editing()
     try:
+        args = _parse_cli_args(argv)
         settings = Settings.from_env()
         logger = configure_logging(settings.log_level)
         system_prompt = load_system_prompt()
@@ -468,7 +530,14 @@ def main() -> None:
                 history_image_turns=settings.multimodal_history_image_turns,
                 media_store=media_store,
             )
-            memory.start_session()
+            resumed_session = False
+            if args.session:
+                if not settings.memory_enabled:
+                    raise ValueError("记忆功能未启用（MEMORY_ENABLED=false），无法恢复指定会话")
+                memory.resume_session(args.session)
+                resumed_session = True
+            else:
+                memory.start_session()
             schedule_tool = None
             files = ProjectFilesTool(Path.cwd(), blocked_paths=(
                 settings.memory_dir, settings.schedule_db, Path(__file__).resolve().parents[2] / "data",
@@ -495,9 +564,11 @@ def main() -> None:
                                Path(__file__).resolve().parents[2] / "resource" / "skills"),
                 AskUserTool(_read_user_reply),
             ]
+            image_tool = None
             pdf_tool = None
             if media_store is not None:
-                tools.append(ReadImageTool(files, media_store))
+                image_tool = ReadImageTool(files, media_store)
+                tools.append(image_tool)
                 pdf_tool = ReadPdfTool(files, media_store, max_render_pages=settings.pdf_max_render_pages)
                 tools.append(pdf_tool)
             if settings.scheduler_enabled:
@@ -554,8 +625,15 @@ def main() -> None:
                 on_tool_event=lambda e: _show_tool_event(e, settings.memory_debug_content),
                 on_model_event=lambda e: _show_model_event(e, settings.memory_debug_content))
             print(f"Lin Agent 已启动（模型：{settings.model}）。输入 /help 查看命令。")
-            print(f"[记忆] 新会话：{memory.state.session_id}，长期事实 {len(memory.state.facts)} 条。")
-            logger.info("agent_started model=%s", settings.model)
+            if resumed_session:
+                active_tasks = sum(1 for t in memory.state.tasks if t["status"] not in {"completed", "cancelled"})
+                print(
+                    f"[记忆] 已恢复会话：{memory.state.session_id}，最近对话 {len(memory.state.recent_turns)} 轮，"
+                    f"未完成任务 {active_tasks} 项，长期事实 {len(memory.state.facts)} 条。"
+                )
+            else:
+                print(f"[记忆] 新会话：{memory.state.session_id}，长期事实 {len(memory.state.facts)} 条。")
+            logger.info("agent_started model=%s session_id=%s resumed=%s", settings.model, memory.state.session_id, resumed_session)
             while True:
                 for notice in memory.notices:
                     print("[记忆] " + notice)
@@ -566,12 +644,12 @@ def main() -> None:
                     print("\n输入解码失败：终端收到的内容不是有效的 UTF-8。请切换终端编码为 UTF-8 后重新输入。")
                     continue
                 except (EOFError, KeyboardInterrupt):
-                    print("\n再见。")
+                    _print_exit(memory.state.session_id if settings.memory_enabled else None, leading_newline=True)
                     return
                 if not text:
                     continue
                 if text == "/exit":
-                    print("再见。")
+                    _print_exit(memory.state.session_id if settings.memory_enabled else None)
                     return
                 if text == "/help":
                     print(HELP)
@@ -579,11 +657,18 @@ def main() -> None:
                 try:
                     if schedule_command(text, schedule_tool):
                         continue
+                    if session_command(text, memory):
+                        continue
                     if memory_command(text, memory):
                         continue
                     if schedule_tool is not None:
                         schedule_tool.begin_request()
                     tts.stop()
+                    for mentioned_dir in extract_user_mentioned_directories(text):
+                        if image_tool is not None:
+                            image_tool.authorize_directory(mentioned_dir)
+                        if pdf_tool is not None:
+                            pdf_tool.authorize_directory(mentioned_dir)
                     parsed_voice = parse_voice_input(text, stt, recorder, tts)
                     if parsed_voice is not None:
                         voice_text, should_send = parsed_voice
@@ -614,14 +699,16 @@ def main() -> None:
                 except CompletedTurnStorageError as exc:
                     print(f"\nAgent：{exc.answer}")
                     print(f"[记忆] {exc}")
+                    _print_exit(memory.state.session_id if settings.memory_enabled else None)
                     return
                 except StorageError as exc:
                     print(f"\n存储错误：{exc}。已停止，请重启核查，勿盲目重试命令。")
+                    _print_exit(memory.state.session_id if settings.memory_enabled else None)
                     return
                 except KeyboardInterrupt:
                     print("\n本轮已中断，不会自动重放工具调用。")
                 except EOFError:
-                    print("\n再见。")
+                    _print_exit(memory.state.session_id if settings.memory_enabled else None, leading_newline=True)
                     return
                 except (AgentStateError, OllamaError, GeminiError, SpeechError, MemoryError, OSError, ValueError) as exc:
                     print(f"\n错误：{exc}")
@@ -630,4 +717,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

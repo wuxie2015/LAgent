@@ -7,7 +7,7 @@ import stat
 from typing import Any
 from uuid import uuid4
 
-from ..common.media import MediaError, MediaStore
+from ..common.media import MediaError, MediaStore, read_authorized_external_file
 from ..common.tool_errors import tool_error
 from ..domain.memory.privacy import redact
 from .read_only import ProjectFilesTool
@@ -38,7 +38,7 @@ class ReadPdfTool:
                     "action": {"type": "string", "enum": ["info", "text", "render"]},
                     "path": {
                         "type": "string",
-                        "description": "项目工作区内的相对 PDF 路径，或用户通过 /pdf 提供的附件路径",
+                        "description": "工作区相对 PDF 路径、用户明确提供的外部目录内绝对路径，或 /pdf 提供的附件标识",
                     },
                     "start_page": {"type": "integer", "minimum": 1, "description": "起始页码（从 1 开始）"},
                     "end_page": {"type": "integer", "minimum": 1, "description": "结束页码（包含）"},
@@ -60,6 +60,12 @@ class ReadPdfTool:
         self.media_store = media_store
         self.max_render_pages = max(1, max_render_pages)
         self._authorized: dict[str, tuple[Path, str]] = {}
+        self._authorized_dirs: list[Path] = []
+
+    def authorize_directory(self, directory: str | Path) -> None:
+        resolved = Path(directory).expanduser().resolve()
+        if resolved.is_dir() and resolved not in self._authorized_dirs:
+            self._authorized_dirs.append(resolved)
 
     def authorize_ref(self, ref: dict[str, Any]) -> str:
         """Allow this session's tool to read a user-ingested PDF inside MediaStore."""
@@ -108,6 +114,18 @@ class ReadPdfTool:
                 raise MediaError(f"PDF 超过大小限制（最大 {self.media_store.max_pdf_bytes // (1024 * 1024)} MB）")
             data = resolved.read_bytes()
             return data, path, display
+
+        external = read_authorized_external_file(
+            path,
+            self._authorized_dirs,
+            max_bytes=self.media_store.max_pdf_bytes,
+            blocked_paths=self.files.blocked_paths,
+        )
+        if external is not None:
+            data, resolved_ext = external
+            if not data.startswith(b"%PDF-"):
+                raise MediaError("文件不是有效的 PDF 文档")
+            return data, str(resolved_ext), resolved_ext.name
 
         resolved = self.files._path(path)
         relative = resolved.relative_to(self.files.root)

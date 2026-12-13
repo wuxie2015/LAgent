@@ -131,12 +131,22 @@ class OllamaErrorTests(unittest.TestCase):
         self.assertEqual(settings.ollama_api_key, "secret-ollama-token")
         self.assertFalse(settings.ollama_verify_ssl)
         self.assertEqual(settings.ollama_num_ctx, 32768)
+        self.assertEqual(settings.ollama_timeout, 600)
         self.assertNotIn("secret-ollama-token", repr(settings))
         client = _model_client(settings)
         self.assertIsInstance(client, OllamaClient)
         self.assertEqual(client.api_key, "secret-ollama-token")
         self.assertFalse(client.verify_ssl)
         self.assertEqual(client.num_ctx, 32768)
+        self.assertEqual(client.timeout, 600)
+
+        with patch.dict("os.environ", {"MODEL_PROVIDER": "ollama", "OLLAMA_TIMEOUT": "900"}, clear=True), patch(
+            "src.common.config._load_dotenv"
+        ):
+            custom = Settings.from_env()
+        self.assertEqual(custom.ollama_timeout, 900)
+        self.assertEqual(_model_client(custom).timeout, 900)
+        self.assertEqual(_model_client(custom, timeout=45).timeout, 45)
 
     def test_num_ctx_is_included_in_chat_and_structured_options(self):
         class Response(io.BytesIO):

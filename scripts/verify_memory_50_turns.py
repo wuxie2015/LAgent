@@ -122,7 +122,7 @@ def main():
                 "prompt_sha256": {name: hashlib.sha256((Path(__file__).resolve().parents[1] / "resource/prompt" / name).read_bytes()).hexdigest()
                                   for name in ("system.md", "memory_extract.md", "task_update.md")}}
     primary_client = OllamaClient(
-        settings.ollama_host, settings.model, timeout=180,
+        settings.ollama_host, settings.model, timeout=settings.ollama_timeout,
         api_key=settings.ollama_api_key, verify_ssl=settings.ollama_verify_ssl,
         num_ctx=settings.ollama_num_ctx,
     )

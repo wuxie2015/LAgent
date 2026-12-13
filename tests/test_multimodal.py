@@ -13,7 +13,13 @@ import pymupdf
 from src.application.agent import Agent
 from src.application.cli import _show_tool_event, parse_inline_media_input, parse_multimodal_input, parse_voice_input
 from src.application.memory_manager import MemoryManager
-from src.common.media import MediaError, MediaStore, capture_clipboard_image, extract_inline_media_paths
+from src.common.media import (
+    MediaError,
+    MediaStore,
+    capture_clipboard_image,
+    extract_inline_media_paths,
+    extract_user_mentioned_directories,
+)
 from src.domain import ToolExecutionEvent
 from src.service.gemini import GeminiClient
 from src.service.memory_store import JsonMemoryStore
@@ -525,6 +531,47 @@ class Phase4VoiceTests(unittest.TestCase):
             )
             self.assertEqual(len(atts_only), 1)
             self.assertIn("请描述并分析图片中的内容", prompt_only)
+
+    def test_authorized_external_directory_reads_images_and_pdfs_in_place(self):
+        with tempfile.TemporaryDirectory() as ws_dir, tempfile.TemporaryDirectory() as ext_dir, tempfile.TemporaryDirectory() as other_dir:
+            ws = Path(ws_dir)
+            ext = Path(ext_dir) / "告警预聚合"
+            ext.mkdir()
+            img = ext / "IMG_1959.JPG"
+            img.write_bytes(make_png_bytes(40, 30))
+            pdf = ext / "doc.pdf"
+            make_hybrid_pdf(pdf)
+            secret = ext / ".env"
+            secret.write_bytes(make_png_bytes(16, 16))
+            other_img = Path(other_dir) / "unmentioned.jpg"
+            other_img.write_bytes(make_png_bytes(16, 16))
+            (ext / "escape.jpg").symlink_to(other_img)
+
+            # Directory extraction ignores / and ~, detects existing external dir.
+            dirs = extract_user_mentioned_directories(f"告诉我 {ext} 这里面写了什么，不要看 / 和 ~/")
+            self.assertEqual(dirs, [ext.resolve()])
+
+            files = ProjectFilesTool(ws)
+            media = MediaStore(Path(other_dir) / "os_tmp")
+            img_tool = ReadImageTool(files, media)
+            pdf_tool = ReadPdfTool(files, media)
+            img_tool.authorize_directory(ext)
+            pdf_tool.authorize_directory(ext)
+
+            ok_img = img_tool.run(path=str(img))
+            self.assertNotIn("error", ok_img)
+            self.assertEqual(len(ok_img["_attachments"]), 1)
+
+            ok_pdf = pdf_tool.run(action="text", path=str(pdf), start_page=1, end_page=1)
+            self.assertNotIn("error", ok_pdf)
+            self.assertIn("SOLARIS-404", ok_pdf["pages"][0]["text"])
+
+            # Unmentioned external dirs, symlink escapes, and sensitive files stay blocked.
+            self.assertIn("error", img_tool.run(path=str(other_img)))
+            self.assertIn("error", img_tool.run(path=str(ext / "escape.jpg")))
+            self.assertIn("error", img_tool.run(path=str(secret)))
+            # Nothing copied into workspace.
+            self.assertEqual(list(ws.iterdir()), [])
 
 
 if __name__ == "__main__":

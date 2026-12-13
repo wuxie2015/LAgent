@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import io
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -129,6 +131,105 @@ def extract_inline_media_paths(text: str) -> tuple[str, list[tuple[str, Path]]]:
     pieces.append(text[cursor:])
     cleaned = "".join(pieces).strip()
     return cleaned, matches
+
+
+_SENSITIVE_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".git", "memory"}
+_SENSITIVE_FILE_PATTERNS = ("*.pem", "*.key", "*credentials*", "*secret*", "*.sqlite*")
+
+
+def _is_sensitive_path(parts: tuple[str, ...]) -> bool:
+    for raw_part in parts:
+        part = raw_part.casefold()
+        if part in _SENSITIVE_DIR_NAMES or part.startswith(".env"):
+            return True
+        if any(fnmatch.fnmatch(part, pat) for pat in _SENSITIVE_FILE_PATTERNS):
+            return True
+    return False
+
+
+def extract_user_mentioned_directories(text: str) -> list[Path]:
+    """Return existing local directories explicitly mentioned by the user (excluding / and ~)."""
+    home = Path.home().resolve()
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for _, _, raw in _scan_tokens(text):
+        if not raw or "://" in raw or not (raw.startswith("/") or raw.startswith("~/")):
+            continue
+        candidate_str = raw
+        while candidate_str:
+            try:
+                expanded = Path(candidate_str).expanduser()
+                if expanded.is_dir():
+                    resolved = expanded.resolve()
+                    if (
+                        resolved != resolved.parent
+                        and resolved != home
+                        and not _is_sensitive_path(resolved.parts)
+                        and resolved not in seen
+                    ):
+                        seen.add(resolved)
+                        found.append(resolved)
+                    break
+            except OSError:
+                pass
+            if candidate_str[-1] in _TRAILING_PUNCT:
+                candidate_str = candidate_str[:-1]
+            else:
+                break
+    return found
+
+
+def read_authorized_external_file(
+    raw_path: str,
+    authorized_dirs: list[Path],
+    *,
+    max_bytes: int,
+    blocked_paths: tuple[Path, ...] = (),
+) -> tuple[bytes, Path] | None:
+    """Safely read an absolute file path inside a user-authorized external directory (no copying)."""
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        return None
+    try:
+        resolved = candidate.resolve()
+    except RuntimeError as exc:
+        raise MediaError("路径包含循环符号链接") from exc
+
+    matched_root = next((root for root in authorized_dirs if resolved.is_relative_to(root)), None)
+    if matched_root is None:
+        return None
+
+    folded_resolved = Path(str(resolved).casefold())
+    for blocked in blocked_paths:
+        if folded_resolved.is_relative_to(Path(str(blocked).casefold())):
+            raise MediaError("禁止访问此运行时路径")
+
+    relative = resolved.relative_to(matched_root)
+    if _is_sensitive_path(relative.parts):
+        raise MediaError("禁止读取敏感或内部路径")
+
+    dir_fd = os.open(matched_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parent.parts:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise MediaError("目标不是普通文件")
+            if info.st_size <= 0:
+                raise MediaError("文件为空")
+            if info.st_size > max_bytes:
+                raise MediaError(f"文件超过大小限制（最大 {max_bytes // (1024 * 1024)} MB）")
+            data = stream.read(max_bytes + 1)
+    finally:
+        os.close(dir_fd)
+
+    if len(data) > max_bytes:
+        raise MediaError(f"文件超过大小限制（最大 {max_bytes // (1024 * 1024)} MB）")
+    return data, resolved
 
 
 def _sniff_image(data: bytes) -> tuple[str, str]:

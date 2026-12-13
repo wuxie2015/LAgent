@@ -83,6 +83,14 @@ python3.10 -m src
 ./run.sh
 ```
 
+退出终端时会输出当前 `session ID` 及恢复命令；下次需要继续同一段对话时，直接传入 `--session`（或 `-s`）即可恢复该会话的最近对话与任务记录（同时继续共享最新的全局长期事实）：
+
+```bash
+./run.sh --session session_你的会话ID
+```
+
+对话过程中也可以用 `/session` 查看当前与历史会话 ID，或用 `/session use <session_id>` 切换会话。
+
 不需要 OpenAI API Key。
 
 ### 4. 与 Agent 对话
