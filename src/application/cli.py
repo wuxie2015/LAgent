@@ -42,7 +42,10 @@ def _model_client(settings, *, model=None, timeout=180, json_mode=False):
         return GeminiClient(settings.gemini_api_key, model or settings.model,
                             timeout=timeout, json_mode=json_mode)
     return OllamaClient(settings.ollama_host, model or settings.model,
-                        timeout=timeout, json_mode=json_mode)
+                        timeout=timeout, json_mode=json_mode,
+                        api_key=settings.ollama_api_key,
+                        verify_ssl=settings.ollama_verify_ssl,
+                        num_ctx=settings.ollama_num_ctx)
 
 
 def _show_model_event(event: ModelExecutionEvent, debug: bool = False) -> None:
@@ -65,9 +68,29 @@ def _read_user_reply(message: str) -> str:
 
 def _show_tool_event(event: ToolExecutionEvent, debug: bool = False) -> None:
     if event.phase == "started":
-        print(f"[工具调用 · 第 {event.round_number} 轮] {event.tool_name}")
+        label = event.tool_name
+        if event.tool_name == "project_files":
+            action = event.arguments.get("action") if isinstance(event.arguments, dict) else None
+            label = {"find": "查找文件", "search": "搜索文件内容", "read": "读取文件"}.get(action, "项目文件操作")
+        print(f"[工具调用 · 第 {event.round_number} 轮] {label}")
     else:
         result = event.result or {}
+        if event.tool_name == "project_files":
+            if "error" in result:
+                print("[工具返回] 文件操作失败，错误详情已提供给模型。")
+                return
+            for key, label, description in (
+                ("paths", "文件查找", "找到 {count} 个文件"),
+                ("matches", "文件内搜索", "找到 {count} 处匹配"),
+                ("lines", "文件读取", "已返回 {count} 行内容"),
+            ):
+                if isinstance(result.get(key), list):
+                    detail = description.format(count=len(result[key]))
+                    completeness = "当前仅返回部分结果" if result.get("truncated") else "结果完整"
+                    print(f"[工具返回] {label}：{detail}，{completeness}。")
+                    return
+            print("[工具返回] 文件操作已返回，暂无可显示的结果摘要。")
+            return
         status = {k: result[k] for k in ("exit_code", "timed_out", "stdout_truncated", "stderr_truncated") if k in result}
         if "results" in result:
             status["result_count"] = len(result["results"])

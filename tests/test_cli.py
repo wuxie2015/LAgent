@@ -20,6 +20,12 @@ class CliTests(unittest.TestCase):
             (_show_model_event, ModelExecutionEvent("completed", 1, [], {"message": {"content": "private-content"}})),
             (_show_tool_event, ToolExecutionEvent("started", 1, "web_search", {"query": "private-content"})),
             (_show_tool_event, ToolExecutionEvent("completed", 1, "web_search", {}, {"results": [{"content": "private-content"}]})),
+            (_show_tool_event, ToolExecutionEvent("completed", 1, "project_files", {}, {"paths": ["private-content"], "truncated": False})),
+            (_show_tool_event, ToolExecutionEvent("completed", 1, "project_files", {}, {"matches": [{"text": "private-content"}], "truncated": True})),
+            (_show_tool_event, ToolExecutionEvent("completed", 1, "project_files", {}, {"lines": [{"text": "private-content"}], "truncated": False})),
+            (_show_tool_event, ToolExecutionEvent("completed", 1, "project_files", {}, {"matches": [], "truncated": False})),
+            (_show_tool_event, ToolExecutionEvent("started", 1, "project_files", {"action": "search", "query": "private-content"})),
+            (_show_tool_event, ToolExecutionEvent("completed", 1, "project_files", {}, {"error": "private-content"})),
             (_show_subagent_event, SimpleNamespace(parent_id="parent", task_id="child", phase="completed", status="completed")),
         ]
         for show, event in events:
@@ -31,7 +37,15 @@ class CliTests(unittest.TestCase):
                         show(event, debug=debug)
                     self.assertEqual(len(output.getvalue().splitlines()), 1)
                     self.assertNotIn("private-content", output.getvalue())
-                    self.assertIn("第 1 轮" if show is _show_model_event else "web_search" if show is _show_tool_event else "child", output.getvalue())
+                    if show is _show_tool_event and event.tool_name == "project_files":
+                        self.assertIn("文件", output.getvalue())
+                        if event.phase == "completed" and "truncated" in event.result:
+                            self.assertIn("当前仅返回部分结果" if event.result["truncated"] else "结果完整", output.getvalue())
+                            for key, unit in (("paths", "个文件"), ("matches", "处匹配"), ("lines", "行内容")):
+                                if key in event.result:
+                                    self.assertIn(f"{len(event.result[key])} {unit}", output.getvalue())
+                    else:
+                        self.assertIn("第 1 轮" if show is _show_model_event else event.tool_name if show is _show_tool_event else "child", output.getvalue())
 
     def test_invalid_utf8_keeps_session_and_accepts_next_question(self):
         question = "朝鲜的首都最近发生了什么新闻"

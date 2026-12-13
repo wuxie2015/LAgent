@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 import sys
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -121,12 +121,27 @@ def main():
                 "tools_enabled": [], "planned_turns": len(QUESTIONS),
                 "prompt_sha256": {name: hashlib.sha256((Path(__file__).resolve().parents[1] / "resource/prompt" / name).read_bytes()).hexdigest()
                                   for name in ("system.md", "memory_extract.md", "task_update.md")}}
-    with urlopen(settings.ollama_host + "/api/tags", timeout=10) as response:
+    primary_client = OllamaClient(
+        settings.ollama_host, settings.model, timeout=180,
+        api_key=settings.ollama_api_key, verify_ssl=settings.ollama_verify_ssl,
+        num_ctx=settings.ollama_num_ctx,
+    )
+    tags_headers = {"Authorization": f"Bearer {settings.ollama_api_key}"} if settings.ollama_api_key else {}
+    tags_request = Request(settings.ollama_host + "/api/tags", headers=tags_headers)
+    tags_kwargs = {"timeout": 10}
+    tags_context = primary_client._ssl_context()
+    if tags_context is not None:
+        tags_kwargs["context"] = tags_context
+    with urlopen(tags_request, **tags_kwargs) as response:
         metadata["model_tags"] = json.load(response)
     write_json(output / "metadata.json", metadata)
-    primary = RecordingClient(OllamaClient(settings.ollama_host, settings.model, timeout=180), "main", output)
-    maintenance = RecordingClient(OllamaClient(settings.ollama_host, settings.memory_model or settings.model,
-        timeout=settings.memory_policy.maintenance_timeout, json_mode=True), "maintenance", output)
+    primary = RecordingClient(primary_client, "main", output)
+    maintenance = RecordingClient(OllamaClient(
+        settings.ollama_host, settings.memory_model or settings.model,
+        timeout=settings.memory_policy.maintenance_timeout, json_mode=True,
+        api_key=settings.ollama_api_key, verify_ssl=settings.ollama_verify_ssl,
+        num_ctx=settings.ollama_num_ctx,
+    ), "maintenance", output)
     extractor = ModelMemoryExtractor(maintenance, settings.memory_policy.extraction_max_chars)
     prompt = load_system_prompt()
     transcript = []

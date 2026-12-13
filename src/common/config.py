@@ -59,6 +59,9 @@ class Settings:
     subagent_policy: SubagentPolicy = field(default_factory=SubagentPolicy)
     model_provider: str = "ollama"
     gemini_api_key: str = field(default="", repr=False)
+    ollama_api_key: str = field(default="", repr=False)
+    ollama_verify_ssl: bool = True
+    ollama_num_ctx: int | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -73,6 +76,9 @@ class Settings:
                    else os.getenv("OLLAMA_MODEL", "huihui-ai_Huihui-Qwen3-4B-abliterated-v2-GGUF:Q4_K_M")),
             model_provider=provider,
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            ollama_api_key=os.getenv("OLLAMA_API_KEY", "").strip(),
+            ollama_verify_ssl=_boolean("OLLAMA_VERIFY_SSL", True),
+            ollama_num_ctx=_optional_positive_int("OLLAMA_NUM_CTX"),
             tavily_api_key=os.getenv("TAVILY_API_KEY") or None,
             search_result_limit=int(os.getenv("SEARCH_RESULT_LIMIT", "5")),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
@@ -154,6 +160,19 @@ def _positive_int(name: str, default: int, allow_zero: bool = False) -> int:
         raise ValueError(f"{name}必须是{'非负' if allow_zero else '正'}整数") from exc
     if value < (0 if allow_zero else 1):
         raise ValueError(f"{name}必须是{'非负' if allow_zero else '正'}整数")
+    return value
+
+
+def _optional_positive_int(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name}必须是正整数") from exc
+    if value < 1:
+        raise ValueError(f"{name}必须是正整数")
     return value
 
 
